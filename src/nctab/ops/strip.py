@@ -6,9 +6,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from nctab.core.model import Line, Program, Text, Token, Word
-from nctab.core.parse import parse_line
-from nctab.ops.base import OpResult, Range, reindex
+from nctab.core.model import Program, Text, Token, Word
+from nctab.ops.base import OpResult, Range
 from nctab.profiles.loader import Profile
 
 _WS = re.compile(r"\s+")
@@ -46,15 +45,19 @@ def strip(program: Program, spec: StripSpec, profile: Profile) -> OpResult:
     result = OpResult(program=program)
     if spec.is_noop:
         return result
-    selected = spec.range.select(program, profile)
-    out: list[Line] = []
+    selected = spec.range.indices(program, profile)
+    source_raw, source_eol = program.raw_lines, program.eols
+    out_raw: list[str] = []
+    out_eol: list[str] = []
 
-    for line in program.lines:
-        if line.index not in selected:
-            out.append(line)
+    for index in range(len(program)):
+        if index not in selected:
+            out_raw.append(source_raw[index])
+            out_eol.append(source_eol[index])
             continue
+        line = program[index]
         if spec.skipped_blocks and line.skipped:
-            result.changed.append(line.index)
+            result.changed.append(index)
             continue
 
         tokens = list(line.tokens)
@@ -73,17 +76,15 @@ def strip(program: Program, spec: StripSpec, profile: Profile) -> OpResult:
 
         raw = "".join(t.text for t in tokens)
         if spec.blank and raw.strip() == "":
-            result.changed.append(line.index)
+            result.changed.append(index)
             continue
-        if raw == line.raw:
-            out.append(line)
-            continue
-        new_line, _ = parse_line(raw, line.eol, line.index, profile)
-        out.append(new_line)
-        result.changed.append(line.index)
-        result.matches += 1
+        out_raw.append(raw)
+        out_eol.append(line.eol)
+        if raw != line.raw:
+            result.changed.append(index)
+            result.matches += 1
 
-    result.program = program.with_lines(reindex(out))
+    result.program = program.with_text_lines(out_raw, out_eol)
     return result
 
 

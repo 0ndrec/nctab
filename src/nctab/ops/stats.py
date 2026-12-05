@@ -12,7 +12,8 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field
 
 from nctab.core.model import LineKind, Program, Word
-from nctab.ops.path import compute_path
+from nctab.core.state import LineState, ModalState, iter_states
+from nctab.ops.path import PathMeter
 from nctab.profiles.loader import Profile
 
 
@@ -78,20 +79,33 @@ def _code_key(word: Word) -> str | None:
 def compute_stats(
     program: Program, profile: Profile, *, file: str | None = None, path: bool = True
 ) -> Stats:
-    axes: dict[str, list[Decimal]] = {}
+    """One pass over the program; memory does not grow with its length."""
+    lo: dict[str, Decimal] = {}
+    hi: dict[str, Decimal] = {}
     g: Counter[str] = Counter()
     m: Counter[str] = Counter()
     tools: set[int] = set()
     feeds: set[Decimal] = set()
     speeds: set[Decimal] = set()
     blocks = motion = comments = blanks = skipped = 0
-    axis_set = set(profile.axes)
+    axis_set = frozenset(profile.axes)
+    tool_word, feed_word, spindle_word = profile.tool_word, profile.feed, profile.spindle
+    meter = PathMeter(profile) if path else None
+    line_states = (
+        iter_states(program, profile)
+        if meter is not None
+        else (LineState(line, _NO_STATE) for line in program)
+    )
 
-    for line in program.lines:
-        if line.kind is LineKind.BLANK:
+    for ls in line_states:
+        line = ls.line
+        if meter is not None:
+            meter.add(ls)
+        kind = line.kind
+        if kind is LineKind.BLANK:
             blanks += 1
             continue
-        if line.kind is LineKind.COMMENT:
+        if kind is LineKind.COMMENT:
             comments += 1
             continue
         words = line.words
@@ -100,14 +114,21 @@ def compute_stats(
         blocks += 1
         if line.skipped:
             skipped += 1
-        if line.kind is LineKind.MOTION:
+        if kind is LineKind.MOTION:
             motion += 1
         for w in words:
-            if not isinstance(w.value, Decimal):
+            v = w.value
+            if not isinstance(v, Decimal):
                 continue
             a = w.addr
             if a in axis_set:
-                axes.setdefault(a, []).append(w.value)
+                low = lo.get(a)
+                if low is None:
+                    lo[a] = hi[a] = v
+                elif v < low:
+                    lo[a] = v
+                elif v > hi[a]:
+                    hi[a] = v
             elif a == "G":
                 key = _code_key(w)
                 if key:
@@ -116,17 +137,17 @@ def compute_stats(
                 key = _code_key(w)
                 if key:
                     m[key] += 1
-            elif a == profile.tool_word:
-                if w.value == w.value.to_integral_value():
-                    tools.add(int(w.value))
-            elif a == profile.feed:
-                feeds.add(w.value)
-            elif a == profile.spindle:
-                speeds.add(w.value)
+            elif a == tool_word:
+                if v == v.to_integral_value():
+                    tools.add(int(v))
+            elif a == feed_word:
+                feeds.add(v)
+            elif a == spindle_word:
+                speeds.add(v)
 
     path_stats: PathStats | None = None
-    if path:
-        p = compute_path(program, profile)
+    if meter is not None:
+        p = meter.result()
         path_stats = PathStats(
             rapid=p.rapid,
             feed=p.feed,
@@ -140,13 +161,13 @@ def compute_stats(
     return Stats(
         file=file,
         profile=profile.id,
-        lines=len(program.lines),
+        lines=len(program),
         blocks=blocks,
         motion_blocks=motion,
         comment_lines=comments,
         blank_lines=blanks,
         skipped_blocks=skipped,
-        axes={a: AxisRange(min=min(v), max=max(v)) for a, v in sorted(axes.items())},
+        axes={a: AxisRange(min=lo[a], max=hi[a]) for a in sorted(lo)},
         gcodes=dict(sorted(g.items())),
         mcodes=dict(sorted(m.items())),
         tools=sorted(tools),
@@ -155,3 +176,6 @@ def compute_stats(
         speeds=sorted(speeds),
         parse_issues=len(program.issues),
     )
+
+
+_NO_STATE = ModalState()

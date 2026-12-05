@@ -10,7 +10,6 @@ the preview even when a target is given.
 from __future__ import annotations
 
 import contextlib
-import difflib
 import json
 import sys
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from nctab.core.format import Rounding
 from nctab.core.io import read_program, write_program
 from nctab.core.model import Program
 from nctab.diff import DiffOptions, DiffResult, build_report, diff_programs, unified
+from nctab.diff.seq import unified_diff
 from nctab.errors import NcIOError, NctabError, ParseError, ProgramError
 from nctab.ops.addr_math import MathOp, MathSpec, addr_math
 from nctab.ops.base import OpResult, Range
@@ -74,6 +74,14 @@ def _console(*, stderr: bool = False) -> Console:
 
 _out = _console()
 _err = _console(stderr=True)
+
+
+def _write_plain(text: str) -> None:
+    """Write text exactly as it is: diffs and snippets need no markup, and rich lays a
+    multi-megabyte diff out in quadratic time."""
+    stream = _out.file
+    stream.write(text)
+    stream.flush()
 
 
 # --------------------------------------------------------------------------- shared options
@@ -179,7 +187,7 @@ def _finish(before: Program, result: OpResult, src: Path, out: Out, common: Comm
     target = out.output or src
     writing = (out.in_place or out.output is not None) and not out.dry_run
     diff = "".join(
-        difflib.unified_diff(
+        unified_diff(
             before.text.splitlines(keepends=True),
             result.program.text.splitlines(keepends=True),
             fromfile=str(src),
@@ -209,7 +217,7 @@ def _finish(before: Program, result: OpResult, src: Path, out: Out, common: Comm
         return
 
     if not writing and diff:
-        _out.print(RText(diff, no_wrap=True), end="")
+        _write_plain(diff)
     for w in result.warnings:
         _err.print(f"[yellow]warning:[/] {w}")
     if common.quiet:
@@ -365,21 +373,27 @@ def diff_cmd(
         ignore_case=ignore_case or normalize_all,
         ignore_blank_lines=ignore_blank or normalize_all,
     )
+    result = diff_programs(prog_a, prog_b, profile, opts)
     if common.json:
-        _out.print_json(
-            build_report(
-                prog_a, prog_b, profile, opts, a_name=str(a), b_name=str(b)
-            ).model_dump_json()
+        report = build_report(
+            prog_a, prog_b, profile, opts, a_name=str(a), b_name=str(b), result=result
         )
-        result = diff_programs(prog_a, prog_b, profile, opts)
+        _out.print_json(report.model_dump_json())
     elif side_by_side:
-        result = diff_programs(prog_a, prog_b, profile, opts)
         _print_side_by_side(result)
     else:
-        result = diff_programs(prog_a, prog_b, profile, opts)
-        text = unified(prog_a, prog_b, profile, opts, a_name=str(a), b_name=str(b), context=context)
+        text = unified(
+            prog_a,
+            prog_b,
+            profile,
+            opts,
+            a_name=str(a),
+            b_name=str(b),
+            context=context,
+            result=result,
+        )
         if text:
-            _out.print(RText(text, no_wrap=True), end="")
+            _write_plain(text)
     if result.identical:
         if not common.quiet and not common.json:
             _err.print("files are identical")
@@ -718,7 +732,7 @@ def snippets_cmd(
             raise ProgramError(f"--set expects NAME=VALUE, got {pair!r}")
         values[name.strip()] = value
     body = catalogue.get(snippet).render(values)
-    _out.print(RText(body, no_wrap=True), end="")
+    _write_plain(body)
 
 
 # --------------------------------------------------------------------------- find / replace
@@ -971,7 +985,7 @@ def _print_side_by_side(result: DiffResult) -> None:
     t.add_column("A", overflow="fold")
     t.add_column("#", justify="right", style="dim")
     t.add_column("B", overflow="fold")
-    for row in result.rows:
+    for row in result.iter_rows():
         style = styles[row.kind]
         t.add_row(
             marks[row.kind],

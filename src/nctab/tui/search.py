@@ -7,7 +7,9 @@ and report their position so the status bar can show ``3/17``.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 from nctab.core.model import Program
 from nctab.ops.find import Match, Query, find
@@ -98,4 +100,11 @@ class SearchState:
         return self.matches[self.index]
 
     def matches_on(self, line: int) -> list[Match]:
-        return [m for m in self.matches if m.line == line]
+        """Matches on one line; ``matches`` is in document order, so this is a bisect."""
+        matches = self.matches
+        lo = bisect_left(matches, line, key=_line_of)
+        hi = bisect_right(matches, line, lo=lo, key=_line_of)
+        return matches[lo:hi]
+
+
+_line_of = attrgetter("line")

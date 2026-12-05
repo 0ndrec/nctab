@@ -69,9 +69,9 @@ def mirror(program: Program, spec: MirrorSpec, profile: Profile) -> OpResult:
     if axis not in profile.axes:
         raise ProgramError(f"axis {axis!r} not in profile {profile.id}")
     center_addr = _CENTER_FOR_AXIS.get(axis)
-    selected = spec.range.select(program, profile)
+    selected = spec.range.indices(program, profile)
     result = OpResult(program=program)
-    new_lines: list[Line] = []
+    changes: dict[int, Line] = {}
     prev_in_range = False
 
     for ls in iter_states(program, profile):
@@ -93,20 +93,17 @@ def mirror(program: Program, spec: MirrorSpec, profile: Profile) -> OpResult:
             ):
                 assert state.motion is not None
                 tokens = _insert_g(list(line.tokens), state.motion, profile.block_number)
-                new_lines.append(line.with_tokens(tuple(tokens)))
+                changes[line.index] = line.with_tokens(tuple(tokens))
                 result.changed.append(line.index)
                 result.warn(
                     f"line {line.index + 1}: explicit G{state.motion:02d} added "
                     "after mirrored range"
                 )
-            else:
-                new_lines.append(line)
             prev_in_range = False
             continue
 
         if any(g in _HOME_CODES for g in explicit_g):
             result.warn("G28/G30/G53 blocks were left untouched")
-            new_lines.append(line)
             prev_in_range = True
             continue
 
@@ -160,11 +157,9 @@ def mirror(program: Program, spec: MirrorSpec, profile: Profile) -> OpResult:
                 result.matches += 1
 
         if changed:
-            new_lines.append(line.with_tokens(tuple(tokens)))
+            changes[line.index] = line.with_tokens(tuple(tokens))
             result.changed.append(line.index)
-        else:
-            new_lines.append(line)
         prev_in_range = True
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_changes(changes)
     return result

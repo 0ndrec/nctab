@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
@@ -24,7 +25,7 @@ from nctab.core.format import Rounding, replace_value
 from nctab.core.model import Line, LineKind, Program, Text, Token, Word
 from nctab.core.parse import parse_line
 from nctab.errors import ProgramError
-from nctab.ops.base import OpResult, Range
+from nctab.ops.base import OpResult, Range, in_order
 from nctab.profiles.loader import Profile
 
 _CODE = re.compile(r"^([GM])(\d+(?:\.\d+)?)$", re.IGNORECASE)
@@ -125,13 +126,41 @@ def _inside(spans: list[tuple[int, int]], a: int, b: int) -> bool:
     return any(a >= s and b <= e for s, e in spans)
 
 
+def _word_probe(query: Query) -> Callable[[str], bool]:
+    """Cheap test that a line's text can hold the word the query looks for."""
+    letter = query.addr if query.addr is not None else (query.code or "?")[0]
+    upper, lower = letter.upper(), letter.lower()
+    return lambda raw: upper in raw or lower in raw
+
+
 def find(program: Program, profile: Profile, query: Query) -> list[Match]:
-    selected = query.range.select(program, profile)
+    selected = query.range.indices(program, profile)
     out: list[Match] = []
     pattern = query.pattern() if query.mode == "text" else None
+    raw_lines = program.raw_lines
+    # C-level prefilter: a line that cannot contain a match is never tokenised
+    probe = _word_probe(query) if pattern is None else pattern.search
 
-    for line in program.lines:
-        if line.index not in selected or line.kind in _SKIP_KINDS:
+    outline = getattr(program.parser, "outline", None) if pattern is not None else None
+
+    for index in in_order(selected):
+        if probe is not None and not probe(raw_lines[index]):
+            continue
+        if outline is not None and pattern is not None:
+            raw = raw_lines[index]
+            facts = outline(raw)
+            if facts is not None:  # text search on a plain line: no need to parse it
+                blank, block, comments = facts
+                if blank:
+                    continue
+                for m in pattern.finditer(raw):
+                    a, b = m.span()
+                    if a == b or (not query.in_comments and _inside(comments, a, b)):
+                        continue
+                    out.append(Match(index, a, b - a, m.group(), block, raw))
+                continue
+        line = program[index]
+        if line.kind in _SKIP_KINDS:
             continue
         raw = line.raw
         if pattern is None:
@@ -170,11 +199,15 @@ def suggest(
 ) -> list[ValueHint]:
     """Distinct values of ``addr`` in the (range of the) program, most frequent first."""
     addr = addr.upper()
-    selected = (rng or Range()).select(program, profile)
+    selected = (rng or Range()).indices(program, profile)
     acc: OrderedDict[str, list] = OrderedDict()
-    for line in program.lines:
-        if line.index not in selected:
+    upper, lower = addr, addr.lower()
+    raw_lines = program.raw_lines
+    for index in in_order(selected):
+        raw = raw_lines[index]
+        if upper not in raw and lower not in raw:
             continue
+        line = program[index]
         for w in line.tokens:
             if not isinstance(w, Word) or w.addr != addr:
                 continue
@@ -340,23 +373,18 @@ def replace(program: Program, spec: ReplaceSpec, profile: Profile) -> OpResult:
 
     pattern = spec.query.pattern() if spec.query.mode == "text" else None
     by_line = _group(matches)
-    new_lines: list[Line] = []
-    for line in program.lines:
-        ms = by_line.get(line.index)
-        if not ms:
-            new_lines.append(line)
-            continue
-
+    changes: dict[int, Line] = {}
+    for index, ms in sorted(by_line.items()):
+        line = program[index]
         raw, became = _rewrite_line(line, ms, spec, pattern)
         result.matches += sum(1 for m in ms if became.get(m.col, m.text) != m.text)
         if raw == line.raw:
-            new_lines.append(line)
             continue
         new_line, issues = parse_line(raw, line.eol, line.index, profile)
         for iss in issues:
             result.warn(f"line {line.index + 1}: replacement produced {iss.code}: {iss.message}")
-        new_lines.append(new_line)
+        changes[index] = new_line
         result.changed.append(line.index)
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_changes(changes)
     return result

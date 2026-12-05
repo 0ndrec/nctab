@@ -7,10 +7,11 @@ normalised text maps straight back to real line numbers.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 
-from nctab.core.model import Line, Program, Word
+from nctab.core.model import Line, Program, Token, Word
 from nctab.profiles.loader import Profile
 
 
@@ -48,11 +49,14 @@ def _number_text(value: Decimal | str) -> str:
 def normalize_line(line: Line, profile: Profile, opts: DiffOptions) -> str:
     if opts.is_exact:
         return line.raw
+    return _normalize_tokens(line.tokens, profile.block_number, opts)
 
+
+def _normalize_tokens(tokens: Iterable[Token], block_addr: str, opts: DiffOptions) -> str:
     parts: list[str] = []
-    for t in line.tokens:
+    for t in tokens:
         if isinstance(t, Word):
-            if opts.ignore_block_numbers and t.addr == profile.block_number:
+            if opts.ignore_block_numbers and t.addr == block_addr:
                 continue
             if opts.ignore_leading_zeros:
                 parts.append(t.addr + _number_text(t.value))
@@ -75,9 +79,57 @@ def normalize_line(line: Line, profile: Profile, opts: DiffOptions) -> str:
     return out.upper() if opts.ignore_case and not opts.ignore_leading_zeros else out
 
 
+def _normalize_pieces(pieces: list[str], block_addr: str, opts: DiffOptions) -> str:
+    """``_normalize_tokens`` over fast-path pieces (see ``Dialect.fast_pieces``);
+    not for ``ignore_leading_zeros``, which needs the numeric values."""
+    keep: list[str] = []
+    for piece in pieces:
+        c = piece[0]
+        if c.isalpha():
+            if opts.ignore_block_numbers and c.upper() == block_addr:
+                continue
+        elif c in "(;":
+            if opts.ignore_comments:
+                continue
+        elif opts.ignore_whitespace:
+            continue
+        keep.append(piece)
+    out = "".join(keep)
+    out = "".join(out.split()) if opts.ignore_whitespace else out.rstrip()
+    return out.upper() if opts.ignore_case else out
+
+
 def normalize(program: Program, profile: Profile, opts: DiffOptions) -> list[str]:
-    """One normalised string per source line, index-aligned with ``program.lines``."""
-    return [normalize_line(ln, profile, opts) for ln in program.lines]
+    """One normalised string per source line, index-aligned with ``program.lines``.
+
+    An exact comparison is the source text itself; otherwise each distinct line is
+    tokenised (no full parse) and rendered once.
+    """
+    raw = program.raw_lines
+    if opts.is_exact:
+        return list(raw)
+    parser = program.parser
+    tokenize: Callable[[str, int], tuple[tuple[Token, ...], object]] | None = getattr(
+        parser, "tokenize", None
+    )
+    block_addr = profile.block_number
+    pieces_of: Callable[[str], list[str] | None] | None = (
+        None if opts.ignore_leading_zeros else getattr(parser, "fast_pieces", None)
+    )
+    seen: dict[str, str] = {}
+    out: list[str] = []
+    append = out.append
+    for index, text in enumerate(raw):
+        norm = seen.get(text)
+        if norm is None and pieces_of is not None:
+            pieces = pieces_of(text)
+            if pieces is not None:
+                norm = seen[text] = _normalize_pieces(pieces, block_addr, opts)
+        if norm is None:
+            tokens = tokenize(text, index)[0] if tokenize else parser.line(text, "", index).tokens
+            norm = seen[text] = _normalize_tokens(tokens, block_addr, opts)
+        append(norm)
+    return out
 
 
 def comparable(

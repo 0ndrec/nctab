@@ -23,15 +23,17 @@ from dataclasses import dataclass
 
 from rich.style import Style
 from rich.text import Text as RichText
+from textual.document._document_navigator import DocumentNavigator
 from textual.message import Message
 from textual.widgets import TextArea
 
 from nctab.core.model import Program
-from nctab.core.parse import parse_text
-from nctab.core.state import g_int
+from nctab.core.parse import dialect, parse_text
+from nctab.core.state import ModalState, StateIndex, g_int
 from nctab.ops.find import Match
 from nctab.profiles.loader import Profile
 from nctab.tui import highlight as hl
+from nctab.tui.document import NcDocument, NcWrappedDocument
 from nctab.tui.search import SearchState
 
 _STYLES: dict[str, Style] = {
@@ -99,7 +101,9 @@ class NcEditor(TextArea):
         self.search = SearchState()
         self.bookmarks: dict[str, int] = {}
         self._program: Program | None = None
-        self._program_text: str | None = None
+        self._program_version = -1
+        self._states = StateIndex(profile)
+        self._stops: dict[str, tuple[int, object]] = {}  # name -> (version, value)
         self._pending_prefix: str | None = None
 
     # -- program ------------------------------------------------------------
@@ -107,21 +111,101 @@ class NcEditor(TextArea):
     def set_profile(self, profile: Profile) -> None:
         self.profile = profile
         self.highlighter.set_profile(profile)
-        self._program = None
+        self.invalidate_program()
         self.refresh()
+
+    def _set_document(self, text: str, language: str | None) -> None:
+        """Plain text goes into documents that scale (see ``nctab.tui.document``)."""
+        if language:
+            super()._set_document(text, language)
+            return
+        self._highlight_query = None
+        document = NcDocument(text)
+        self.document = document
+        self.wrapped_document = NcWrappedDocument(document, tab_width=self.indent_width)
+        self.navigator = DocumentNavigator(self.wrapped_document)
+        self._build_highlight_map()
+        self.move_cursor((0, 0))
+        self._rewrap_and_refresh_virtual_size()
+        if hasattr(self, "_states"):  # TextArea.__init__ loads the first document before ours runs
+            self.invalidate_program()
+
+    @property
+    def version(self) -> int:
+        """Changes whenever the text does (a new document counts as a change)."""
+        document = self.document
+        return (id(document) << 32) + document.version if isinstance(document, NcDocument) else -1
 
     @property
     def program(self) -> Program:
-        """The parsed document, re-parsed only when the text actually changed."""
-        text = self.text
-        if self._program is None or self._program_text != text:
-            self._program = parse_text(text, self.profile)
-            self._program_text = text
+        """The document as a program; built again only after the text changed."""
+        document = self.document
+        if not isinstance(document, NcDocument):
+            return parse_text(self.text, self.profile)
+        version = self.version
+        if self._program is None or self._program_version != version:
+            edited = document.take_edited_from()
+            self._states.invalidate(0 if edited is None else edited)
+            self._program = document.program(dialect(self.profile))
+            self._program_version = version
         return self._program
 
     def invalidate_program(self) -> None:
         self._program = None
-        self._program_text = None
+        self._program_version = -1
+        self._states = StateIndex(self.profile)
+        self._stops.clear()
+
+    def state_at(self, row: int) -> ModalState | None:
+        """Modal state in effect on line ``row`` (after it), or ``None`` past the end.
+
+        Kept in snapshots every few hundred lines and dropped only from the first
+        edited line down, so moving the cursor or typing costs a few hundred lines
+        of work however long the program is.
+        """
+        program = self.program
+        if not 0 <= row < len(program):
+            return None
+        return self._states.state_at(row, program.__getitem__)
+
+    def _cached(self, name: str, build):
+        version = self.version
+        hit = self._stops.get(name)
+        if hit is not None and hit[0] == version and version != -1:
+            return hit[1]
+        value = build()
+        self._stops[name] = (version, value)
+        return value
+
+    def apply_text(self, text: str) -> bool:
+        """Make the buffer ``text`` with one undoable edit covering only the lines that
+        differ, so an operation on a huge program does not copy all of it into undo.
+        Returns False when the text is already the same."""
+        old = self.document.lines
+        new = NcDocument(text).lines
+        n_old, n_new = len(old), len(new)
+        limit = min(n_old, n_new)
+        top = 0
+        while top < limit and old[top] == new[top]:
+            top += 1
+        if top == n_old == n_new:
+            return False
+        tail = 0
+        while tail < limit - top and old[n_old - 1 - tail] == new[n_new - 1 - tail]:
+            tail += 1
+        if top + tail in (n_old, n_new):  # lines only added or only removed: widen by one
+            if top:
+                top -= 1
+            else:
+                tail -= 1
+        last = n_old - tail - 1
+        self.replace(
+            self.document.newline.join(new[top : n_new - tail]),
+            (top, 0),
+            (last, len(old[last])),
+            maintain_selection_offset=False,
+        )
+        return True
 
     def load_program(self, text: str) -> None:
         self.load_text(text)
@@ -161,9 +245,13 @@ class NcEditor(TextArea):
 
     def goto_block(self, number: int) -> bool:
         """Jump to the block with this N number. False when there is none."""
-        for line in self.program.lines:
-            if line.block_number == number:
-                self.goto_line(line.index, one_based=False)
+        program = self.program
+        digits = str(number)
+        for index, raw in enumerate(program.raw_lines):
+            if digits not in raw:
+                continue  # cannot carry N<number>: skip without parsing
+            if program[index].block_number == number:
+                self.goto_line(index, one_based=False)
                 return True
         return False
 
@@ -181,11 +269,19 @@ class NcEditor(TextArea):
     # -- tool / mode stops --------------------------------------------------
 
     def tool_stops(self) -> list[ToolStop]:
-        """Lines that change the tool, in order."""
+        """Lines that change the tool, in order (computed once per version of the text)."""
+        return self._cached("tools", self._tool_stops)
+
+    def _tool_stops(self) -> list[ToolStop]:
         out: list[ToolStop] = []
+        program = self.program
         t_addr = self.profile.tool_word
+        letters = (t_addr.upper(), t_addr.lower())
         last: int | None = None
-        for line in self.program.lines:
+        for index, raw in enumerate(program.raw_lines):
+            if letters[0] not in raw and letters[1] not in raw:
+                continue
+            line = program[index]
             word = line.word(t_addr)
             if word is None:
                 continue
@@ -194,16 +290,22 @@ class NcEditor(TextArea):
                 continue
             last = tool
             label = (line.comment or line.raw).strip()
-            out.append(ToolStop(line.index, tool, label))
+            out.append(ToolStop(index, tool, label))
         return out
 
     def mode_stops(self) -> list[int]:
-        """Lines where an explicit motion G word appears."""
+        """Lines where an explicit motion G word appears (computed once per version)."""
+        return self._cached("modes", self._mode_stops)
+
+    def _mode_stops(self) -> list[int]:
         out: list[int] = []
-        for line in self.program.lines:
-            for w in line.words:
+        program = self.program
+        for index, raw in enumerate(program.raw_lines):
+            if "G" not in raw and "g" not in raw:
+                continue
+            for w in program[index].words:
                 if w.addr == "G" and g_int(w) in (0, 1, 2, 3):
-                    out.append(line.index)
+                    out.append(index)
                     break
         return out
 

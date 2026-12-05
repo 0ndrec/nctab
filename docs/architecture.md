@@ -44,10 +44,48 @@ core · geom ── profiles
   as the CLI. No transform logic lives in `tui/` or `app.py`.
 - **The parser does not raise.** Suspicious input becomes a `ParseIssue`; modal
   semantics live in `core.state`, validation in `check`.
-- **Check rules are isolated.** Each rule is `(ctx) -> Iterable[Diagnostic]`,
-  registered in `check.rules.RULES` with a stable `code`. Rules never modify or raise.
+- **Check rules are isolated.** Each rule is a `check.rules.Rule` subclass with a
+  stable `code`, registered in `RULES`. It sees the program one line at a time
+  (`line(ls)`, then `end(last)`), so `check` is one streaming pass whatever the
+  number of rules. Rules never modify or raise.
 - **Safe writes.** `core.io` writes `<file>.tmp` then `os.replace`; the detected
   encoding (UTF-8, UTF-8 BOM, cp1251, latin-1) is preserved.
+
+## Large programs
+
+CAM output runs to millions of lines, so every path is built to cost about what
+the text costs, and to repeat no work:
+
+- **`Program` stores text, not tokens.** It holds the source lines and their
+  terminators; `program[i]` / `program.lines` parse a line when it is read. Parsing
+  goes through `core.parse.Dialect`, which memoises whole lines by text (CAM
+  programs repeat a lot) and interns tokens, so `G01` is one object however many
+  lines carry it. `with_changes` / `with_raw_changes` share every untouched line's
+  text with the original.
+- **Fast tokeniser with a reference behind it.** A profile-specific regex splits
+  ordinary lines (words, spaces, comments) in one C call; anything it does not cover
+  goes to `_tokenize_slow`, the reference tokeniser, so both always agree
+  (`tests/test_scale.py` checks it). `Dialect.outline` answers "blank? block number?
+  comment spans?" without building tokens at all, for text search.
+- **Look at the text before parsing it.** Operations, `find`, the outline and the
+  editor's tool/mode stops first test the raw line (`"T" in raw`, a regex
+  `search`) and parse only the lines that can matter.
+- **One pass.** `stats` and `check` walk the program once; state is carried by
+  `core.state.apply_line`, which shares unchanged state objects.
+- **Diff that stays linear.** `diff.seq` hands inputs up to 10⁶ line pairs to
+  difflib (so small diffs are exactly what they always were) and splits larger
+  ones at rare common lines (patience/histogram style), so repetitive programs no
+  longer go quadratic. A comparison is computed once per command.
+- **An editor without O(n) per keystroke.** `tui.document.NcDocument` keeps its
+  text, widest line and a version counter up to date from `replace_range`;
+  `NcWrappedDocument` keeps no per-line tables while soft wrap is off. The editor
+  builds its `Program` once per version, takes the modal state from a
+  `core.state.StateIndex` (a snapshot every 256 lines, dropped from the edited row
+  down), applies operations as one edit covering only the changed lines, and
+  redoes an active search after typing pauses on big files.
+
+The next step up would be a compiled tokeniser (mypyc or a small native module);
+the Python one is now bound by object creation, about 1 µs per new word.
 
 ## Exit codes
 

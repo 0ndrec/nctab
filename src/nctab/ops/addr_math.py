@@ -74,7 +74,7 @@ def addr_math(program: Program, spec: MathSpec, profile: Profile) -> OpResult:
                 matches += 1
         return line.with_tokens(tuple(tokens)) if changed else None
 
-    result = map_lines(program, spec.range.select(program, profile), fn)
+    result = map_lines(program, spec.range.indices(program, profile), fn)
     result.matches = matches
     for w in warnings:
         result.warn(w)

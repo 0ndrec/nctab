@@ -1,6 +1,7 @@
 id = "haas-mill"
 label = "Haas milling (Fanuc-compatible ISO)"
 block_number = "N"
+max_block_number = 99999
 comment = [";", "()"]
 program_delimiters = ["%"]
 axes = ["X", "Y", "Z", "A", "B", "C"]

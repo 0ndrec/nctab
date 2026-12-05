@@ -29,6 +29,8 @@ class Profile(BaseModel):
     id: str
     label: str
     block_number: str = "N"
+    max_block_number: int | None = None
+    """Largest block number the control accepts (Fanuc and Haas: 99999); None = no limit."""
     comment: list[str] = Field(default_factory=lambda: [";", "()"])
     program_delimiters: list[str] = Field(default_factory=lambda: ["%"])
     axes: list[str] = Field(default_factory=lambda: ["X", "Y", "Z", "A", "B", "C"])
