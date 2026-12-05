@@ -6,9 +6,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from nctab.core.model import Line, LineKind, Program, Text, Token, Word
-from nctab.core.parse import parse_line
 from nctab.errors import ProgramError
-from nctab.ops.base import OpResult, Range
+from nctab.ops.base import OpResult, Range, in_order
 from nctab.profiles.loader import Profile
 
 
@@ -71,42 +70,50 @@ def renumber(program: Program, spec: RenumberSpec, profile: Profile) -> OpResult
     if spec.step <= 0 and not spec.strip:
         raise ProgramError("renumber step must be positive")
 
-    selected = spec.range.select(program, profile)
+    selected = spec.range.indices(program, profile)
     n_addr = profile.block_number
     result = OpResult(program=program)
-    new_lines: list[Line] = []
+    changes: dict[int, str] = {}
     num = spec.start
+    limit = profile.max_block_number
+    over: int | None = None  # first line given a number past the control's limit
 
-    for line in program.lines:
-        if line.index not in selected or not _eligible(line, spec):
-            new_lines.append(line)
+    for index in in_order(selected):
+        line = program[index]
+        if not _eligible(line, spec):
             continue
 
         if spec.strip:
             if line.word(n_addr) is None:
-                new_lines.append(line)
                 continue
             tokens = _strip_n(line.tokens, n_addr)
         else:
+            if limit is not None and num > limit and over is None:
+                over = index
             text = f"{n_addr}{num:0{spec.width}d}"
             tokens = _set_n(line.tokens, Word(n_addr, Decimal(num), text))
             num += spec.step
 
         raw = "".join(t.text for t in tokens)
         if raw == line.raw:
-            new_lines.append(line)
             continue
-        new_line, _ = parse_line(raw, line.eol, line.index, profile)
-        new_lines.append(new_line)
-        result.changed.append(line.index)
+        changes[index] = raw
+        result.changed.append(index)
         result.matches += 1
+
+    if over is not None:
+        result.warn(
+            f"block numbers pass {n_addr}{limit} from line {over + 1}, more than "
+            f"{profile.id} accepts: use a smaller --start/--step, or --strip"
+        )
 
     if any(
         _is_text(t, "macro") and "GOTO" in t.text.upper()
-        for line in program.lines
-        for t in line.tokens
+        for i, raw in enumerate(program.raw_lines)
+        if "GO" in raw.upper()
+        for t in program[i].tokens
     ):
         result.warn("program contains GOTO: jump targets were not updated")
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_raw_changes(changes)
     return result

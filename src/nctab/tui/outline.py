@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from textual.message import Message
@@ -43,7 +44,15 @@ def build_outline(program: Program, profile: Profile) -> list[Section]:
     current: list[OutlineEntry] | None = None
     last_tool: int | None = None
 
-    for line in program.lines:
+    # Only a line holding the tool letter or a comment can start a section or
+    # label one; the rest (nearly every line) is skipped without being parsed.
+    marks = {t_addr.upper(), t_addr.lower()} | {c[0] for c in profile.comment if c}
+    relevant = re.compile("[" + "".join(re.escape(c) for c in sorted(marks)) + "]").search
+
+    for index, raw in enumerate(program.raw_lines):
+        if relevant(raw) is None:
+            continue
+        line = program[index]
         word = line.word(t_addr)
         tool = g_int(word) if word is not None else None
 

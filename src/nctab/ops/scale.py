@@ -39,30 +39,27 @@ def scale(program: Program, spec: ScaleSpec, profile: Profile) -> OpResult:
 
     axes = tuple(a.upper() for a in spec.axes if a.upper() in profile.axes)
     about = {a.upper(): v for a, v in spec.about.items()}
-    selected = spec.range.select(program, profile)
-    new_lines: list[Line] = []
+    selected = spec.range.indices(program, profile)
+    changes: dict[int, Line] = {}
 
     for ls in iter_states(program, profile):
         line = ls.line
         if line.index not in selected or line.kind is not LineKind.MOTION:
             if line.index in selected and spec.also_feed and line.has(profile.feed):
                 new_line = _scale_feed_only(line, spec, profile, result)
-                new_lines.append(new_line)
                 if new_line is not line:
                     result.changed.append(line.index)
-                continue
-            new_lines.append(line)
+                    changes[line.index] = new_line
             continue
         if any(w.addr == "G" and g_int(w) in _HOME_CODES for w in line.words):
             result.warn("G28/G30/G53 blocks were left untouched")
-            new_lines.append(line)
             continue
         new_line = _scale_line(ls, axes, about, spec, profile, result)
         if new_line is not line:
             result.changed.append(line.index)
-        new_lines.append(new_line)
+            changes[line.index] = new_line
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_changes(changes)
     return result
 
 

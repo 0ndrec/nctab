@@ -40,28 +40,25 @@ def shift(program: Program, spec: ShiftSpec, profile: Profile) -> OpResult:
     if unknown:
         result.warn(f"axes not in profile {profile.id}: {', '.join(unknown)}")
 
-    selected = spec.range.select(program, profile)
-    new_lines: list[Line] = []
+    selected = spec.range.indices(program, profile)
+    changes: dict[int, Line] = {}
 
     for ls in iter_states(program, profile):
         line = ls.line
         if line.index not in selected or line.kind is not LineKind.MOTION:
-            new_lines.append(line)
             continue
         if _is_home_line(line):
             result.warn("G28/G30/G53 blocks were left untouched")
-            new_lines.append(line)
             continue
         if ls.state.incremental and not spec.also_incremental:
-            new_lines.append(line)
             continue
 
         new_line = _shift_line(ls, deltas, spec, profile, result)
         if new_line is not line:
             result.changed.append(line.index)
-        new_lines.append(new_line)
+            changes[line.index] = new_line
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_changes(changes)
     return result
 
 

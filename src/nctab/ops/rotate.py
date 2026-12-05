@@ -43,20 +43,23 @@ def rotate(program: Program, spec: RotateSpec, profile: Profile) -> OpResult:
         return result
     exact = is_right_angle(spec.deg)
     digits = spec.digits if spec.digits is not None else (None if exact else profile.digits)
-    selected = spec.range.select(program, profile)
-    new_lines: list[Line] = []
+    selected = spec.range.indices(program, profile)
+    changes: dict[int, Line] = {}
 
-    if any(w.addr == "G" and g_int(w) == 68 for ln in program.lines for w in ln.words):
+    if any(
+        w.addr == "G" and g_int(w) == 68
+        for i, raw in enumerate(program.raw_lines)
+        if "68" in raw
+        for w in program[i].words
+    ):
         result.warn("program already uses G68 coordinate rotation")
 
     for ls in iter_states(program, profile):
         line, state = ls.line, ls.state
         if line.index not in selected or line.kind is not LineKind.MOTION:
-            new_lines.append(line)
             continue
         if any(w.addr == "G" and g_int(w) in _HOME_CODES for w in line.words):
             result.warn("G28/G30/G53 blocks were left untouched")
-            new_lines.append(line)
             continue
         if state.plane_code != 17:
             if not spec.force:
@@ -69,9 +72,9 @@ def rotate(program: Program, spec: RotateSpec, profile: Profile) -> OpResult:
         new_line = _rotate_line(ls, spec, digits, profile, result)
         if new_line is not line:
             result.changed.append(line.index)
-        new_lines.append(new_line)
+            changes[line.index] = new_line
 
-    result.program = program.with_lines(new_lines)
+    result.program = program.with_changes(changes)
     return result
 
 

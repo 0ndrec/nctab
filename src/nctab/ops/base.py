@@ -8,7 +8,7 @@ indices are recorded so the TUI can build undo entries and highlight changes.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from dataclasses import replace as _replace
 from typing import Literal
@@ -94,44 +94,77 @@ class Range:
 
     def select(self, program: Program, profile: Profile) -> set[int]:
         """0-based indices of lines inside the range."""
-        n = len(program.lines)
+        return set(self.indices(program, profile))
+
+    def indices(self, program: Program, profile: Profile) -> Collection[int]:
+        """Like ``select`` but cheap for big programs: line ranges come back as a
+        ``range`` (O(1) membership, no million-element set), and finding blocks or a
+        tool reads only the lines that can carry the address."""
+        n = len(program)
         if self.is_all:
-            return set(range(n))
+            return range(n)
         if self.lines is not None:
             a, b = self.lines
             lo = (a or 1) - 1
             hi = (b or n) - 1
-            return set(range(max(lo, 0), min(hi, n - 1) + 1))
+            return range(max(lo, 0), min(hi, n - 1) + 1)
         if self.blocks is not None:
             a, b = self.blocks
             out: set[int] = set()
             inside = a is None
-            for line in program.lines:
-                bn = line.block_number
+            for index, bn in _block_numbers(program, profile):
                 if bn is not None and a is not None and bn >= a:
                     inside = True
                 if inside and bn is not None and b is not None and bn > b:
                     break
                 if inside:
-                    out.add(line.index)
+                    out.add(index)
             return out
         assert self.tool is not None
-        out = set()
-        inside = False
-        for line in program.lines:
-            t = line.word(profile.tool_word)
-            if t is not None:
-                code = g_int(t)
-                if code is not None:
-                    if inside and code != self.tool:
-                        break
-                    if code == self.tool:
-                        inside = True
-            if inside:
-                out.add(line.index)
-        if not out:
+        start: int | None = None
+        stop = n
+        for index in _lines_with(program, profile.tool_word):
+            t = program[index].word(profile.tool_word)
+            if t is None:
+                continue
+            code = g_int(t)
+            if code is None:
+                continue
+            if start is not None and code != self.tool:
+                stop = index
+                break
+            if code == self.tool and start is None:
+                start = index
+        if start is None:
             raise ProgramError(f"tool T{self.tool} not found in program")
-        return out
+        return range(start, stop)
+
+
+def in_order(indices: Collection[int]) -> Iterable[int]:
+    """Indices in ascending order (a ``range`` already is)."""
+    return indices if isinstance(indices, range) else sorted(indices)
+
+
+def _lines_with(program: Program, addr: str) -> Iterator[int]:
+    """Indices of lines whose text contains the address letter (either case).
+
+    A cheap C-level filter in front of the tokeniser: a line without the letter
+    cannot carry the word, so it is never parsed.
+    """
+    upper, lower = addr.upper(), addr.lower()
+    for index, raw in enumerate(program.raw_lines):
+        if upper in raw or lower in raw:
+            yield index
+
+
+def _block_numbers(program: Program, profile: Profile) -> Iterator[tuple[int, int | None]]:
+    """``(index, block number)`` for every line, parsing only lines that can have one."""
+    upper, lower = profile.block_number.upper(), profile.block_number.lower()
+    for index, raw in enumerate(program.raw_lines):
+        if upper in raw or lower in raw:
+            yield index, program[index].block_number
+        else:
+            yield index, None
 
 
 # --------------------------------------------------------------------------- helpers
@@ -146,19 +179,23 @@ def map_lines(
         {LineKind.BLANK, LineKind.COMMENT, LineKind.HEADER}
     ),
 ) -> OpResult:
-    """Apply ``fn`` to each selected line. ``fn`` returns a new line or ``None`` for no change."""
-    wanted = set(indices)
-    new_lines: list[Line] = []
+    """Apply ``fn`` to each selected line. ``fn`` returns a new line or ``None`` for no change.
+
+    Only the lines ``fn`` actually changes are kept in memory; the new program
+    shares the text of every other line with the input.
+    """
+    wanted = indices if isinstance(indices, range | set | frozenset) else set(indices)
+    changes: dict[int, Line] = {}
     result = OpResult(program=program)
-    for line in program.lines:
-        if line.index in wanted and line.kind not in skip_kinds:
-            out = fn(line)
-            if out is not None and out is not line:
-                result.changed.append(line.index)
-                new_lines.append(out)
-                continue
-        new_lines.append(line)
-    result.program = program.with_lines(new_lines)
+    for index in in_order(wanted):
+        line = program[index]
+        if line.kind in skip_kinds:
+            continue
+        out = fn(line)
+        if out is not None and out is not line:
+            result.changed.append(index)
+            changes[index] = out
+    result.program = program.with_changes(changes)
     return result
 
 

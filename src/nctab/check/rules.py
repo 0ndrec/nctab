@@ -1,31 +1,33 @@
 """Syntax and light-semantic checks (goal.md §6.3).
 
-Each rule is a function ``(ctx) -> Iterable[Diagnostic]`` registered in ``RULES``.
-Rules never modify the program and never raise: anything they cannot judge is
-left alone. Adding a rule means appending to ``RULES`` and giving it a new
-stable ``code``.
+Each rule is a class registered in ``RULES``. The driver walks the program once
+and shows every rule each line state in order (``Rule.line``), then calls
+``Rule.end`` with the last one, so checking a program of any length keeps only
+the rules' own small state in memory. Rules never modify the program and never
+raise: anything they cannot judge is left alone. Adding a rule means appending a
+class to ``RULES`` and giving it a new stable ``code``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 
 from nctab.check.model import Diagnostic, Severity
 from nctab.core.model import LineKind, Program
-from nctab.core.state import CANNED_CYCLES, LineState, g_int, states
+from nctab.core.state import CANNED_CYCLES, LineState, g_int, iter_states
 from nctab.geom.arc import center_from_ijk, center_from_r, radius_mismatch
 from nctab.profiles.loader import Profile
 
 DEFAULT_ARC_TOLERANCE = Decimal("0.001")
+
+Found = list[Diagnostic] | None
 
 
 @dataclass(frozen=True, slots=True)
 class Context:
     program: Program
     profile: Profile
-    line_states: list[LineState]
     arc_tolerance: Decimal = DEFAULT_ARC_TOLERANCE
 
     def diag(self, ls: LineState | None, severity: Severity, code: str, message: str) -> Diagnostic:
@@ -41,59 +43,104 @@ class Context:
         )
 
 
-Rule = Callable[[Context], Iterable[Diagnostic]]
-RULES: list[Rule] = []
+class Rule:
+    """One check. ``line`` sees each line state in program order and returns what it
+    found there (or ``None``); ``end`` runs once after the last line. A rule that
+    has seen enough sets ``done`` and is not shown further lines."""
+
+    done: bool = False
+
+    def __init__(self, ctx: Context) -> None:
+        self.ctx = ctx
+
+    def line(self, ls: LineState) -> Found:
+        return None
+
+    def end(self, last: LineState | None) -> Found:
+        return None
 
 
-def rule(fn: Rule) -> Rule:
-    RULES.append(fn)
-    return fn
+RULES: list[type[Rule]] = []
+
+
+def rule(cls: type[Rule]) -> type[Rule]:
+    RULES.append(cls)
+    return cls
+
+
+def _g_codes(ls: LineState) -> set[int | None]:
+    return {g_int(w) for w in ls.line.words if w.addr == "G"}
+
+
+def _has_m(ls: LineState, codes: tuple[int, ...]) -> bool:
+    return any(g_int(w) in codes for w in ls.line.words if w.addr == "M")
 
 
 # --------------------------------------------------------------------------- syntax
 
+_ISSUE_SEVERITY: dict[str, Severity] = {
+    "unclosed-comment": "error",
+    "word-no-value": "error",
+    "bad-macro": "error",
+    "unexpected-char": "warning",
+}
+
 
 @rule
-def parse_issues(ctx: Context) -> Iterator[Diagnostic]:
+class ParseIssues(Rule):
     """Problems the tokeniser recorded: unclosed comments, stray characters, bare letters."""
-    severity: dict[str, Severity] = {
-        "unclosed-comment": "error",
-        "word-no-value": "error",
-        "bad-macro": "error",
-        "unexpected-char": "warning",
-    }
-    for issue in ctx.program.issues:
-        ls = ctx.line_states[issue.line] if issue.line < len(ctx.line_states) else None
-        yield ctx.diag(ls, severity.get(issue.code, "warning"), issue.code, issue.message)
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx)
+        self._issues = ctx.program.parser.issues
+        self._raw = ctx.program.raw_lines
+
+    def line(self, ls: LineState) -> Found:
+        index = ls.line.index
+        issues = self._issues(self._raw[index], index)
+        if not issues:
+            return None
+        return [
+            self.ctx.diag(ls, _ISSUE_SEVERITY.get(i.code, "warning"), i.code, i.message)
+            for i in issues
+        ]
 
 
 @rule
-def duplicate_address(ctx: Context) -> Iterator[Diagnostic]:
+class DuplicateAddress(Rule):
     """Two words with the same address in one block (``X1. X2.``) — v1 does not support it."""
-    exempt = {"G", "M"}
-    for ls in ctx.line_states:
+
+    def line(self, ls: LineState) -> Found:
+        words = ls.line.words
+        if len(words) < 2:
+            return None
         seen: dict[str, int] = {}
-        for w in ls.line.words:
-            if w.addr in exempt:
-                continue
-            seen[w.addr] = seen.get(w.addr, 0) + 1
-        for addr, n in seen.items():
-            if n > 1:
-                yield ctx.diag(
-                    ls, "error", "duplicate-address", f"address {addr} appears {n} times"
-                )
+        for w in words:
+            if w.addr not in ("G", "M"):
+                seen[w.addr] = seen.get(w.addr, 0) + 1
+        return [
+            self.ctx.diag(ls, "error", "duplicate-address", f"address {addr} appears {n} times")
+            for addr, n in seen.items()
+            if n > 1
+        ] or None
 
 
 @rule
-def unknown_code(ctx: Context) -> Iterator[Diagnostic]:
+class UnknownCode(Rule):
     """G or M code the profile's dictionary does not list."""
-    if not ctx.profile.gcodes and not ctx.profile.mcodes:
-        return
-    for ls in ctx.line_states:
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx)
+        profile = ctx.profile
+        self.done = not profile.gcodes and not profile.mcodes
+
+    def line(self, ls: LineState) -> Found:
+        profile = self.ctx.profile
+        out: list[Diagnostic] = []
         for w in ls.line.words:
             if w.addr not in ("G", "M") or not isinstance(w.value, Decimal):
                 continue
-            table = ctx.profile.gcodes if w.addr == "G" else ctx.profile.mcodes
+            table = profile.gcodes if w.addr == "G" else profile.mcodes
             if not table:
                 continue
             code = g_int(w)
@@ -103,185 +150,239 @@ def unknown_code(ctx: Context) -> Iterator[Diagnostic]:
                 else {f"{w.addr}{w.value.normalize():f}"}
             )
             if not (keys & table.keys()):
-                yield ctx.diag(
-                    ls, "warning", "unknown-code", f"{w.text} is not in profile {ctx.profile.id}"
+                out.append(
+                    self.ctx.diag(
+                        ls, "warning", "unknown-code", f"{w.text} is not in profile {profile.id}"
+                    )
                 )
+        return out or None
 
 
 # --------------------------------------------------------------------------- semantics
 
 
 @rule
-def comp_without_offset(ctx: Context) -> Iterator[Diagnostic]:
+class CompWithoutOffset(Rule):
     """G41/G42 turned on without a D word, here or already modal."""
-    d_addr = ctx.profile.radius_comp
-    for ls in ctx.line_states:
-        codes = {g_int(w) for w in ls.line.words if w.addr == "G"}
-        if not (codes & {41, 42}):
-            continue
+
+    def line(self, ls: LineState) -> Found:
+        if not (_g_codes(ls) & {41, 42}):
+            return None
+        d_addr = self.ctx.profile.radius_comp
         if ls.line.has(d_addr) or ls.state.d is not None:
-            continue
-        yield ctx.diag(
-            ls, "warning", "comp-without-offset", f"cutter compensation without a {d_addr} word"
-        )
+            return None
+        return [
+            self.ctx.diag(
+                ls, "warning", "comp-without-offset", f"cutter compensation without a {d_addr} word"
+            )
+        ]
 
 
 @rule
-def length_comp_without_offset(ctx: Context) -> Iterator[Diagnostic]:
+class LengthCompWithoutOffset(Rule):
     """G43/G44 without an H word."""
-    h_addr = ctx.profile.length_comp
-    for ls in ctx.line_states:
-        codes = {g_int(w) for w in ls.line.words if w.addr == "G"}
-        if not (codes & {43, 44}) or ls.line.has(h_addr):
-            continue
-        yield ctx.diag(
-            ls, "warning", "length-comp-without-offset", f"G43/G44 without an {h_addr} word"
-        )
+
+    def line(self, ls: LineState) -> Found:
+        h_addr = self.ctx.profile.length_comp
+        if not (_g_codes(ls) & {43, 44}) or ls.line.has(h_addr):
+            return None
+        return [
+            self.ctx.diag(
+                ls, "warning", "length-comp-without-offset", f"G43/G44 without an {h_addr} word"
+            )
+        ]
 
 
 @rule
-def cutting_without_spindle(ctx: Context) -> Iterator[Diagnostic]:
+class CuttingWithoutSpindle(Rule):
     """The first feed move happens while the spindle is off."""
-    for ls in ctx.line_states:
+
+    def line(self, ls: LineState) -> Found:
         if not ls.is_motion or ls.state.motion == 0:
-            continue
+            return None
+        self.done = True  # only the first feed move matters
         if ls.state.spindle != "off":
-            return  # spindle started before the first cut: nothing to report
-        yield ctx.diag(
-            ls, "warning", "cutting-without-spindle", "feed move before M03/M04 starts the spindle"
-        )
-        return
+            return None
+        return [
+            self.ctx.diag(
+                ls,
+                "warning",
+                "cutting-without-spindle",
+                "feed move before M03/M04 starts the spindle",
+            )
+        ]
 
 
 @rule
-def speed_without_spindle(ctx: Context) -> Iterator[Diagnostic]:
+class SpeedWithoutSpindle(Rule):
     """An S word with no M03/M04 anywhere before the first cut."""
-    s_addr = ctx.profile.spindle
-    for ls in ctx.line_states:
-        if ls.line.has(s_addr) and ls.state.spindle == "off":
-            has_m = any(g_int(w) in (3, 4) for w in ls.line.words if w.addr == "M")
-            if not has_m:
-                yield ctx.diag(
-                    ls,
-                    "info",
-                    "speed-without-spindle",
-                    f"{s_addr} word without M03/M04 on the block",
-                )
+
+    def line(self, ls: LineState) -> Found:
+        s_addr = self.ctx.profile.spindle
+        if not ls.line.has(s_addr) or ls.state.spindle != "off" or _has_m(ls, (3, 4)):
+            return None
+        return [
+            self.ctx.diag(
+                ls, "info", "speed-without-spindle", f"{s_addr} word without M03/M04 on the block"
+            )
+        ]
 
 
 @rule
-def incremental_not_restored(ctx: Context) -> Iterator[Diagnostic]:
+class IncrementalNotRestored(Rule):
     """Program ends while still in G91."""
-    if not ctx.line_states:
-        return
-    last = ctx.line_states[-1]
-    if last.state.incremental:
-        yield ctx.diag(
-            last,
-            "warning",
-            "incremental-not-restored",
-            f"program ends in {ctx.profile.incremental} ({ctx.profile.absolute} is never restored)",
-        )
+
+    done = True  # judged at the end only
+
+    def end(self, last: LineState | None) -> Found:
+        if last is None or not last.state.incremental:
+            return None
+        profile = self.ctx.profile
+        return [
+            self.ctx.diag(
+                last,
+                "warning",
+                "incremental-not-restored",
+                f"program ends in {profile.incremental} ({profile.absolute} is never restored)",
+            )
+        ]
 
 
 @rule
-def feed_missing(ctx: Context) -> Iterator[Diagnostic]:
+class FeedMissing(Rule):
     """A G01/G02/G03 move with no feed rate in effect."""
-    for ls in ctx.line_states:
+
+    def line(self, ls: LineState) -> Found:
         if not ls.is_motion or ls.state.motion not in (1, 2, 3):
-            continue
-        if ls.state.feed is None:
-            yield ctx.diag(ls, "error", "feed-missing", "feed move with no F word in effect")
-            return
-        return
+            return None
+        self.done = True  # the first feed move decides
+        if ls.state.feed is not None:
+            return None
+        return [self.ctx.diag(ls, "error", "feed-missing", "feed move with no F word in effect")]
 
 
 @rule
-def tool_not_changed(ctx: Context) -> Iterator[Diagnostic]:
+class ToolNotChanged(Rule):
     """A T word that is never followed by M06 before the next motion.
 
     Only for dialects that actually use M06: on a lathe ``T0101`` selects the
     tool and its offset on its own.
     """
-    if not any("M06" in p.upper() for p in ctx.profile.toolchange_patterns):
-        return
-    t_addr = ctx.profile.tool_word
-    pending: LineState | None = None
-    for ls in ctx.line_states:
-        if any(g_int(w) == 6 for w in ls.line.words if w.addr == "M"):
-            pending = None
-            continue
-        if ls.line.has(t_addr):
-            pending = ls
-            continue
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx)
+        self.done = not any("M06" in p.upper() for p in ctx.profile.toolchange_patterns)
+        self._pending: LineState | None = None
+
+    def line(self, ls: LineState) -> Found:
+        if _has_m(ls, (6,)):
+            self._pending = None
+            return None
+        if ls.line.has(self.ctx.profile.tool_word):
+            self._pending = ls
+            return None
+        pending = self._pending
         if pending is not None and ls.is_motion:
-            yield ctx.diag(
-                pending, "info", "tool-not-changed", "T word without M06 before the next motion"
-            )
-            pending = None
+            self._pending = None
+            return [
+                self.ctx.diag(
+                    pending, "info", "tool-not-changed", "T word without M06 before the next motion"
+                )
+            ]
+        return None
 
 
 @rule
-def missing_program_end(ctx: Context) -> Iterator[Diagnostic]:
+class MissingProgramEnd(Rule):
     """No M02/M30 anywhere."""
-    for ls in ctx.line_states:
-        if any(g_int(w) in (2, 30) for w in ls.line.words if w.addr == "M"):
-            return
-    yield ctx.diag(None, "warning", "missing-program-end", "no M02 or M30 in the program")
+
+    def line(self, ls: LineState) -> Found:
+        if _has_m(ls, (2, 30)):
+            self.done = True
+        return None
+
+    def end(self, last: LineState | None) -> Found:
+        if self.done:
+            return None
+        return [
+            self.ctx.diag(None, "warning", "missing-program-end", "no M02 or M30 in the program")
+        ]
 
 
 @rule
-def missing_delimiter(ctx: Context) -> Iterator[Diagnostic]:
+class MissingDelimiter(Rule):
     """Fanuc-style dialects expect the program to be wrapped in ``%`` (goal.md §14)."""
-    if not ctx.profile.program_delimiters:
-        return
-    delim = ctx.profile.program_delimiters[0]
-    found = any(delim in ls.line.raw for ls in ctx.line_states if ls.line.kind is LineKind.HEADER)
-    if not found:
-        yield ctx.diag(
-            None, "warning", "missing-delimiter", f"program has no {delim} delimiter line"
-        )
+
+    def __init__(self, ctx: Context) -> None:
+        super().__init__(ctx)
+        delimiters = ctx.profile.program_delimiters
+        self._delim = delimiters[0] if delimiters else ""
+        self._found = not delimiters
+        self.done = self._found
+
+    def line(self, ls: LineState) -> Found:
+        if ls.line.kind is LineKind.HEADER and self._delim in ls.line.raw:
+            self._found = self.done = True
+        return None
+
+    def end(self, last: LineState | None) -> Found:
+        if self._found:
+            return None
+        return [
+            self.ctx.diag(
+                None, "warning", "missing-delimiter", f"program has no {self._delim} delimiter line"
+            )
+        ]
 
 
 # --------------------------------------------------------------------------- arcs
 
+_CENTER = {"X": "I", "Y": "J", "Z": "K"}
+
 
 @rule
-def arc_problems(ctx: Context) -> Iterator[Diagnostic]:
+class ArcProblems(Rule):
     """R together with IJK, an arc with neither, or a centre the endpoints disagree with."""
-    for ls in ctx.line_states:
+
+    def line(self, ls: LineState) -> Found:
         state = ls.state
         if not state.is_arc or ls.line.kind is not LineKind.MOTION:
-            continue
+            return None
+        ctx = self.ctx
+        line = ls.line
         u, v = state.plane[0], state.plane[1]
-        i_addr = {"X": "I", "Y": "J", "Z": "K"}.get(u)
-        j_addr = {"X": "I", "Y": "J", "Z": "K"}.get(v)
-        wr = ls.line.word("R")
-        wi = ls.line.word(i_addr) if i_addr else None
-        wj = ls.line.word(j_addr) if j_addr else None
+        i_addr = _CENTER.get(u)
+        j_addr = _CENTER.get(v)
+        wr = line.word("R")
+        wi = line.word(i_addr) if i_addr else None
+        wj = line.word(j_addr) if j_addr else None
 
         if wr is not None and (wi is not None or wj is not None):
-            yield ctx.diag(ls, "error", "arc-r-and-ijk", "arc gives both R and I/J/K")
-            continue
+            return [ctx.diag(ls, "error", "arc-r-and-ijk", "arc gives both R and I/J/K")]
         if wr is None and wi is None and wj is None:
-            yield ctx.diag(ls, "error", "arc-no-center", "arc has neither R nor I/J/K")
-            continue
+            return [ctx.diag(ls, "error", "arc-no-center", "arc has neither R nor I/J/K")]
 
         su, sv = state.start.get(u), state.start.get(v)
         eu, ev = state.position.get(u), state.position.get(v)
         if None in (su, sv, eu, ev):
-            continue
+            return None
         assert su is not None and sv is not None and eu is not None and ev is not None
 
         if wr is not None and wr.is_numeric:
             if su == eu and sv == ev:
-                yield ctx.diag(
-                    ls, "error", "arc-r-full-circle", "R cannot describe a full circle; use I/J/K"
-                )
-                continue
+                return [
+                    ctx.diag(
+                        ls,
+                        "error",
+                        "arc-r-full-circle",
+                        "R cannot describe a full circle; use I/J/K",
+                    )
+                ]
             if center_from_r(su, sv, eu, ev, wr.number, state.motion == 2) is None:
-                yield ctx.diag(ls, "error", "arc-r-too-small", f"chord is longer than 2*{wr.text}")
-            continue
+                return [
+                    ctx.diag(ls, "error", "arc-r-too-small", f"chord is longer than 2*{wr.text}")
+                ]
+            return None
 
         if (wi is None or wi.is_numeric) and (wj is None or wj.is_numeric):
             i = wi.number if wi is not None else Decimal(0)
@@ -292,27 +393,34 @@ def arc_problems(ctx: Context) -> Iterator[Diagnostic]:
                 cu, cv = center_from_ijk(su, sv, i, j)
             delta = radius_mismatch(su, sv, eu, ev, cu, cv)
             if delta > ctx.arc_tolerance:
-                yield ctx.diag(
-                    ls,
-                    "error",
-                    "arc-radius-mismatch",
-                    f"start and end radii differ by {delta:.4f}",
-                )
+                return [
+                    ctx.diag(
+                        ls,
+                        "error",
+                        "arc-radius-mismatch",
+                        f"start and end radii differ by {delta:.4f}",
+                    )
+                ]
+        return None
 
 
 @rule
-def cycle_without_cancel(ctx: Context) -> Iterator[Diagnostic]:
+class CycleWithoutCancel(Rule):
     """A canned cycle that is still active at the end of the program."""
-    if not ctx.line_states:
-        return
-    last = ctx.line_states[-1]
-    if last.state.motion in CANNED_CYCLES:
-        yield ctx.diag(
-            last,
-            "warning",
-            "cycle-without-cancel",
-            f"canned cycle G{last.state.motion} is never cancelled by G80",
-        )
+
+    done = True  # judged at the end only
+
+    def end(self, last: LineState | None) -> Found:
+        if last is None or last.state.motion not in CANNED_CYCLES:
+            return None
+        return [
+            self.ctx.diag(
+                last,
+                "warning",
+                "cycle-without-cancel",
+                f"canned cycle G{last.state.motion} is never cancelled by G80",
+            )
+        ]
 
 
 # --------------------------------------------------------------------------- driver
@@ -324,11 +432,32 @@ def check_program(
     *,
     arc_tolerance: Decimal = DEFAULT_ARC_TOLERANCE,
 ) -> list[Diagnostic]:
-    ctx = Context(program, profile, states(program, profile), arc_tolerance)
-    out: list[Diagnostic] = []
-    for r in RULES:
-        out.extend(r(ctx))
-    return out
+    """Run every rule over the program in a single pass.
+
+    Diagnostics come back grouped by rule, in ``RULES`` order, each group in line order.
+    """
+    ctx = Context(program, profile, arc_tolerance)
+    rules = [cls(ctx) for cls in RULES]
+    found: list[list[Diagnostic]] = [[] for _ in rules]
+    live = [(r, found[i]) for i, r in enumerate(rules) if not r.done]
+    last: LineState | None = None
+    for ls in iter_states(program, profile):
+        last = ls
+        retire = False
+        for r, bucket in live:
+            if r.done:
+                retire = True
+                continue
+            out = r.line(ls)
+            if out:
+                bucket.extend(out)
+        if retire:
+            live = [(r, b) for r, b in live if not r.done]
+    for r, bucket in zip(rules, found, strict=True):
+        out = r.end(last)
+        if out:
+            bucket.extend(out)
+    return [d for bucket in found for d in bucket]
 
 
 def rule_codes() -> list[str]:

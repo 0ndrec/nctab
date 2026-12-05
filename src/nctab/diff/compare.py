@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import difflib
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from nctab.core.model import Program
 from nctab.diff.normalize import DiffOptions, comparable
+from nctab.diff.seq import Opcode, grouped, opcodes
 from nctab.profiles.loader import Profile
 
 OpKind = Literal["equal", "replace", "delete", "insert"]
@@ -56,7 +57,12 @@ class DiffReport(BaseModel):
 @dataclass(slots=True)
 class DiffResult:
     hunks: list[Hunk] = field(default_factory=list)
-    rows: list[Row] = field(default_factory=list)
+    opcodes: list[Opcode] = field(default_factory=list)
+    """Edit script over the normalised lines (indices into ``a_map`` / ``b_map``)."""
+    a: Program | None = None
+    b: Program | None = None
+    a_map: list[int] = field(default_factory=list)
+    b_map: list[int] = field(default_factory=list)
 
     @property
     def identical(self) -> bool:
@@ -68,6 +74,35 @@ class DiffResult:
         changed = sum(max(h.a_len, h.b_len) for h in self.hunks if h.kind == "replace")
         return added, removed, changed
 
+    @property
+    def rows(self) -> list[Row]:
+        """Side-by-side rows, built on demand (one per line of the longer side)."""
+        return list(self.iter_rows())
+
+    def iter_rows(self) -> Iterator[Row]:
+        a, b = self.a, self.b
+        if a is None or b is None:
+            return
+        a_raw, b_raw = a.raw_lines, b.raw_lines
+        a_map, b_map = self.a_map, self.b_map
+        for kind, i1, i2, j1, j2 in self.opcodes:
+            a_idx = a_map[i1:i2]
+            b_idx = b_map[j1:j2]
+            if kind == "equal":
+                for ai, bi in zip(a_idx, b_idx, strict=True):
+                    yield Row("equal", ai + 1, bi + 1, a_raw[ai], b_raw[bi])
+                continue
+            for n in range(max(len(a_idx), len(b_idx))):
+                ai = a_idx[n] if n < len(a_idx) else None
+                bi = b_idx[n] if n < len(b_idx) else None
+                yield Row(
+                    kind,
+                    None if ai is None else ai + 1,
+                    None if bi is None else bi + 1,
+                    None if ai is None else a_raw[ai],
+                    None if bi is None else b_raw[bi],
+                )
+
 
 def diff_programs(
     a: Program, b: Program, profile: Profile, opts: DiffOptions | None = None
@@ -75,43 +110,26 @@ def diff_programs(
     opts = opts or DiffOptions()
     a_norm, a_map = comparable(a, profile, opts)
     b_norm, b_map = comparable(b, profile, opts)
-    matcher = difflib.SequenceMatcher(a=a_norm, b=b_norm, autojunk=False)
-    result = DiffResult()
+    codes = opcodes(a_norm, b_norm)
+    result = DiffResult(opcodes=codes, a=a, b=b, a_map=a_map, b_map=b_map)
+    a_raw, b_raw = a.raw_lines, b.raw_lines
 
-    for kind, i1, i2, j1, j2 in matcher.get_opcodes():
+    for kind, i1, i2, j1, j2 in codes:
+        if kind == "equal":
+            continue
         a_idx = a_map[i1:i2]
         b_idx = b_map[j1:j2]
-        a_raw = [a.lines[i].raw for i in a_idx]
-        b_raw = [b.lines[i].raw for i in b_idx]
-
-        if kind == "equal":
-            for ai, bi in zip(a_idx, b_idx, strict=True):
-                result.rows.append(Row("equal", ai + 1, bi + 1, a.lines[ai].raw, b.lines[bi].raw))
-            continue
-
         result.hunks.append(
             Hunk(
-                kind=kind,  # type: ignore[arg-type]
+                kind=kind,
                 a_start=(a_idx[0] + 1) if a_idx else (a_map[i1 - 1] + 2 if i1 else 1),
                 a_len=len(a_idx),
                 b_start=(b_idx[0] + 1) if b_idx else (b_map[j1 - 1] + 2 if j1 else 1),
                 b_len=len(b_idx),
-                a_lines=a_raw,
-                b_lines=b_raw,
+                a_lines=[a_raw[i] for i in a_idx],
+                b_lines=[b_raw[i] for i in b_idx],
             )
         )
-        for n in range(max(len(a_idx), len(b_idx))):
-            ai = a_idx[n] if n < len(a_idx) else None
-            bi = b_idx[n] if n < len(b_idx) else None
-            result.rows.append(
-                Row(
-                    kind,  # type: ignore[arg-type]
-                    None if ai is None else ai + 1,
-                    None if bi is None else bi + 1,
-                    None if ai is None else a.lines[ai].raw,
-                    None if bi is None else b.lines[bi].raw,
-                )
-            )
     return result
 
 
@@ -124,33 +142,35 @@ def unified(
     a_name: str = "a",
     b_name: str = "b",
     context: int = 3,
+    result: DiffResult | None = None,
 ) -> str:
-    """Unified diff of the *original* text, aligned by the normalised comparison."""
-    opts = opts or DiffOptions()
-    a_norm, a_map = comparable(a, profile, opts)
-    b_norm, b_map = comparable(b, profile, opts)
-    a_show = [a.lines[i].raw + "\n" for i in a_map]
-    b_show = [b.lines[i].raw + "\n" for i in b_map]
-    matcher = difflib.SequenceMatcher(a=a_norm, b=b_norm, autojunk=False)
+    """Unified diff of the *original* text, aligned by the normalised comparison.
+
+    Pass the ``result`` of ``diff_programs`` for the same inputs to skip comparing again.
+    """
+    if result is None or result.a is not a or result.b is not b:
+        result = diff_programs(a, b, profile, opts)
+    a_map, b_map = result.a_map, result.b_map
+    a_raw, b_raw = a.raw_lines, b.raw_lines
 
     out: list[str] = []
-    groups = list(matcher.get_grouped_opcodes(context))
-    if not groups:
+    groups = list(grouped(result.opcodes, context))
+    if not groups or result.identical:
         return ""
     out.append(f"--- {a_name}\n")
     out.append(f"+++ {b_name}\n")
     for group in groups:
         i1, i2 = group[0][1], group[-1][2]
         j1, j2 = group[0][3], group[-1][4]
-        a_first = (a_map[i1] + 1) if i1 < len(a_map) else len(a.lines)
-        b_first = (b_map[j1] + 1) if j1 < len(b_map) else len(b.lines)
+        a_first = (a_map[i1] + 1) if i1 < len(a_map) else len(a)
+        b_first = (b_map[j1] + 1) if j1 < len(b_map) else len(b)
         out.append(f"@@ -{a_first},{i2 - i1} +{b_first},{j2 - j1} @@\n")
         for kind, k1, k2, l1, l2 in group:
             if kind == "equal":
-                out.extend(" " + s for s in a_show[k1:k2])
+                out.extend(" " + a_raw[i] + "\n" for i in a_map[k1:k2])
                 continue
-            out.extend("-" + s for s in a_show[k1:k2])
-            out.extend("+" + s for s in b_show[l1:l2])
+            out.extend("-" + a_raw[i] + "\n" for i in a_map[k1:k2])
+            out.extend("+" + b_raw[i] + "\n" for i in b_map[l1:l2])
     return "".join(out)
 
 
@@ -162,8 +182,10 @@ def build_report(
     *,
     a_name: str | None = None,
     b_name: str | None = None,
+    result: DiffResult | None = None,
 ) -> DiffReport:
-    result = diff_programs(a, b, profile, opts)
+    if result is None or result.a is not a or result.b is not b:
+        result = diff_programs(a, b, profile, opts)
     added, removed, changed = result.counts()
     return DiffReport(
         a=a_name,

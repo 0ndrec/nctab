@@ -9,6 +9,7 @@ suspicious as a ``ParseIssue`` instead of raising. Modal-state analysis lives in
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 
 from nctab.core.model import Line, LineKind, ParseIssue, Program, Text, Token, Word
@@ -37,6 +38,29 @@ def split_lines(text: str) -> list[tuple[str, str]]:
     if start < len(text) or not out:
         out.append((text[start:], ""))
     return out
+
+
+def split_raw(text: str) -> tuple[list[str], list[str]]:
+    """``split_lines`` as two parallel lists, ``(contents, eols)``.
+
+    A file with one kind of line ending (nearly every file) is split by a single
+    ``str.split`` in C; mixed endings take the general path.
+    """
+    cr = text.count("\r")
+    lf = text.count("\n")
+    crlf = text.count("\r\n") if cr and lf else 0
+    if cr == 0 or lf == 0 or cr == lf == crlf:
+        sep = "\r\n" if crlf else ("\r" if cr else "\n")
+        raw = text.split(sep)
+        if raw[-1] == "" and len(raw) > 1:
+            raw.pop()  # text ends with a terminator: no empty line after it
+            eol = [sep] * len(raw)
+        else:
+            eol = [sep] * len(raw)
+            eol[-1] = ""
+        return raw, eol
+    pairs = split_lines(text)
+    return [c for c, _ in pairs], [e for _, e in pairs]
 
 
 def _match_brackets(text: str, i: int) -> int:
@@ -73,10 +97,10 @@ def _scan_macro_expr(text: str, i: int, profile: Profile) -> int:
     return j
 
 
-def tokenize(
+def _tokenize_slow(
     text: str, profile: Profile, line_no: int = 0
 ) -> tuple[tuple[Token, ...], list[ParseIssue]]:
-    """Tokenise one line (without terminator)."""
+    """The reference tokeniser: character by character, handles every construct."""
     tokens: list[Token] = []
     issues: list[ParseIssue] = []
     i = 0
@@ -210,84 +234,345 @@ def tokenize(
     return tuple(tokens), issues
 
 
-def _classify(tokens: tuple[Token, ...], profile: Profile) -> LineKind:
-    words = [t for t in tokens if isinstance(t, Word)]
-    texts = [t for t in tokens if isinstance(t, Text)]
-    kinds = {t.kind for t in texts}
+# --------------------------------------------------------------------------- fast path
+#
+# Almost every line of a real program is nothing but address words, spaces and
+# perhaps a comment. For those one C-level ``findall`` splits the line; the
+# reference tokeniser above runs only for the rest (macros, ``%``, block skip,
+# unclosed comments, stray characters), so both always agree.
+#
+# Why the regex cannot disagree with ``_tokenize_slow``:
+# * a word needs a sign, digit, dot or space right after its letter, while every
+#   macro keyword (IF, GOTO, DO, …) has a second letter there, so a keyword can
+#   never be read as a word;
+# * any character the regex does not cover leaves a gap, and a gap sends the
+#   whole line to the reference tokeniser.
 
-    if not words and kinds <= {"space"}:
-        return LineKind.BLANK
-    if "percent" in kinds:
-        return LineKind.HEADER
-    if not words or all(w.addr == profile.block_number for w in words):
-        if "comment" in kinds and kinds <= {"space", "comment", "skip"}:
-            return LineKind.COMMENT
-        return LineKind.OTHER
+_WORD_RE = r"[A-Za-z]\s*[+-]?(?:\d+\.?\d*|\.\d+)"
+_INTERN_LIMIT = 1 << 17
+_MEMO_LIMIT = 1 << 16
 
-    axes = set(profile.axes)
-    has_axis = False
-    has_g = False
-    has_m = False
-    only_o = True
-    for w in words:
-        if w.addr == profile.block_number:
-            continue
-        if w.addr != "O":
-            only_o = False
-        if w.addr in axes:
-            has_axis = True
-        elif w.addr == "G":
-            has_g = True
-            if (
-                isinstance(w.value, Decimal)
-                and w.value == w.value.to_integral_value()
-                and int(w.value) in _MOTION_G
-            ):
-                has_axis = True  # G00–G03 count as motion even without axes
-        elif w.addr == "M":
-            has_m = True
+# Interned fast-path tokens, shared by every program and keyed by their text: a
+# word like ``G01`` or ``F300.`` is one object however many lines carry it. The
+# kind follows from the first character, so one table serves words, spaces and
+# comments. Bounded: cleared when full.
+_tokens: dict[str, Token] = {}
 
-    if only_o:
-        return LineKind.HEADER
-    if has_axis:
-        return LineKind.MOTION
-    if has_g:
-        return LineKind.PREP
-    if has_m:
-        return LineKind.MCODE
-    return LineKind.OTHER
+# Frozen dataclasses pay for ``object.__setattr__`` on every field in ``__init__``;
+# the hot path fills the slots through their descriptors instead (same objects).
+_word_addr = Word.__dict__["addr"].__set__
+_word_value = Word.__dict__["value"].__set__
+_word_text = Word.__dict__["text"].__set__
+_new = object.__new__
 
 
-def _block_number(tokens: tuple[Token, ...], profile: Profile) -> int | None:
-    for t in tokens:
-        if isinstance(t, Word) and t.addr == profile.block_number:
-            if isinstance(t.value, Decimal) and t.value == t.value.to_integral_value():
-                return int(t.value)
+def _make_token(piece: str) -> Token:
+    if len(_tokens) >= _INTERN_LIMIT:
+        _tokens.clear()
+    c = piece[0]
+    tok: Token
+    if c.isalpha():
+        tok = _new(Word)
+        _word_addr(tok, c.upper())
+        _word_value(tok, Decimal(piece[1:].strip()))
+        _word_text(tok, piece)
+    elif c in "(;":
+        tok = Text("comment", piece)
+    else:
+        tok = Text("space", piece)
+    _tokens[piece] = tok
+    return tok
+
+
+_BLOCK_WORDS: dict[str, Callable[[str], re.Match[str] | None]] = {}
+
+
+def _block_word(letter: str) -> Callable[[str], re.Match[str] | None]:
+    """``search`` for the first word with this address letter, value in group 1."""
+    found = re.compile(
+        f"[{letter.upper()}{letter.lower()}]" + r"\s*([+-]?(?:\d+\.?\d*|\.\d+))"
+    ).search
+    _BLOCK_WORDS[letter] = found
+    return found
+
+
+_line_slots = tuple(
+    Line.__dict__[name].__set__
+    for name in ("index", "tokens", "eol", "kind", "block_number", "skipped", "_words")
+)
+
+
+def _new_line(
+    index: int,
+    tokens: tuple[Token, ...],
+    eol: str,
+    kind: LineKind,
+    block: int | None,
+    skipped: bool,
+    words: tuple[Word, ...],
+) -> Line:
+    """``Line(index, tokens, eol, kind, block, skipped)`` with ``words`` precomputed."""
+    line = _new(Line)
+    s_index, s_tokens, s_eol, s_kind, s_block, s_skipped, s_words = _line_slots
+    s_index(line, index)
+    s_tokens(line, tokens)
+    s_eol(line, eol)
+    s_kind(line, kind)
+    s_block(line, block)
+    s_skipped(line, skipped)
+    s_words(line, words)
+    return line
+
+
+_ZERO_TO_THREE = frozenset(Decimal(n) for n in _MOTION_G)
+_Parsed = tuple[
+    tuple[Token, ...], LineKind, int | None, bool, tuple[Word, ...], tuple[tuple[str, str], ...]
+]
+
+
+class Dialect:
+    """Everything the tokeniser needs from a profile, precomputed once.
+
+    Also the ``LineParser`` that ``Program`` reads its lines through: it memoises
+    whole lines by their text, so repeated lines cost one dictionary lookup.
+    """
+
+    __slots__ = ("_fast", "_full", "_memo", "axes", "block", "profile")
+
+    def __init__(self, profile: Profile) -> None:
+        self.profile = profile
+        self.axes = frozenset(profile.axes)
+        self.block = profile.block_number
+        self._memo: dict[str, _Parsed] = {}
+        parts = [_WORD_RE, r"\s+"]
+        if profile.paren_comments:
+            parts.append(r"\([^)]*\)")
+        if profile.semicolon_comments:
+            parts.append(r";.*")
+        specials = (profile.skip_address, *profile.program_delimiters)
+        # a dialect whose skip mark or delimiter could look like a word or a space
+        # would need the reference tokeniser's ordering, so it never takes the fast path
+        unsafe = any(not c or c.isalnum() or c.isspace() or c in "+-.();" for c in specials)
+        self._fast = None if unsafe else re.compile("|".join(parts)).findall
+        # the same split as a yes/no test that builds nothing; atomic and possessive,
+        # so it commits to each piece exactly as findall does and cannot backtrack
+        self._full = None if unsafe else re.compile("(?>" + "|".join(parts) + ")*+").fullmatch
+
+    # -- tokens -------------------------------------------------------------
+
+    def fast_pieces(self, text: str) -> list[str] | None:
+        """The fast path's split of ``text`` into token texts, or ``None`` if it
+        cannot handle the line. A piece is a word if it starts with a letter, a
+        comment if it starts with ``(`` or ``;``, whitespace otherwise."""
+        fast = self._fast
+        if fast is None:
             return None
-    return None
+        pieces: list[str] = fast(text)
+        if sum(map(len, pieces)) != len(text):
+            return None
+        return pieces
+
+    def outline(self, text: str) -> tuple[bool, int | None, list[tuple[int, int]]] | None:
+        """``(blank, block number, comment spans)`` of a line without building tokens,
+        or ``None`` if the fast path cannot read it (then parse the line).
+
+        Agrees with ``line()``: ``blank`` is ``kind is LineKind.BLANK``, the block
+        number is the first block word's integer value, and the spans are the
+        ``(start, end)`` offsets of the comment tokens.
+        """
+        full = self._full
+        if full is None or full(text) is None:
+            return None
+        block_addr = self.block
+        if "(" not in text and ";" not in text:
+            # Only words and spaces, and every letter starts a word: the first block
+            # letter is the first block word, and a line with no word is blank.
+            if not text.strip():
+                return True, None, []
+            if len(block_addr) != 1 or not block_addr.isalpha():
+                return False, None, []
+            found = (_BLOCK_WORDS.get(block_addr) or _block_word(block_addr))(text)
+            if found is None:
+                return False, None, []
+            value = Decimal(found.group(1))
+            return False, int(value) if value == value.to_integral_value() else None, []
+        pieces = self.fast_pieces(text)
+        assert pieces is not None
+        blank = True
+        seen_block = False
+        block: int | None = None
+        spans: list[tuple[int, int]] = []
+        pos = 0
+        for piece in pieces:
+            end = pos + len(piece)
+            c = piece[0]
+            if c.isalpha():
+                blank = False
+                if not seen_block and c.upper() == block_addr:
+                    seen_block = True
+                    value = Decimal(piece[1:].strip())
+                    if value == value.to_integral_value():
+                        block = int(value)
+            elif c in "(;":
+                blank = False
+                spans.append((pos, end))
+            pos = end
+        return blank, block, spans
+
+    def fast_tokens(self, text: str) -> tuple[Token, ...] | None:
+        """Tokens of a plain line, or ``None`` when the reference tokeniser is needed."""
+        fast = self._fast
+        if fast is None:
+            return None
+        pieces: list[str] = fast(text)
+        if sum(map(len, pieces)) != len(text):
+            return None  # something the fast path does not handle
+        get = _tokens.get
+        return tuple([get(piece) or _make_token(piece) for piece in pieces])
+
+    def tokenize(self, text: str, line_no: int = 0) -> tuple[tuple[Token, ...], list[ParseIssue]]:
+        tokens = self.fast_tokens(text)
+        if tokens is not None:
+            return tokens, []
+        return _tokenize_slow(text, self.profile, line_no)
+
+    # -- whole lines --------------------------------------------------------
+
+    def _parse(self, raw: str) -> _Parsed:
+        tokens = self.fast_tokens(raw)
+        problems: tuple[tuple[str, str], ...] = ()
+        if tokens is None:
+            tokens, issues = _tokenize_slow(raw, self.profile, 0)
+            problems = tuple((i.code, i.message) for i in issues)
+        kind, block, skipped, words = self._describe(tokens)
+        return tokens, kind, block, skipped, words, problems
+
+    def _lookup(self, raw: str) -> _Parsed:
+        memo = self._memo
+        parsed = memo.get(raw)
+        if parsed is None:
+            if len(memo) >= _MEMO_LIMIT:
+                memo.clear()
+            parsed = memo[raw] = self._parse(raw)
+        return parsed
+
+    def line(self, raw: str, eol: str, index: int) -> Line:
+        tokens, kind, block, skipped, words, _ = self._lookup(raw)
+        return _new_line(index, tokens, eol, kind, block, skipped, words)
+
+    def issues(self, raw: str, index: int) -> list[ParseIssue]:
+        full = self._full
+        if full is not None and full(raw) is not None:
+            return []  # plain lines have nothing to report; skip building tokens
+        return [ParseIssue(index, code, msg) for code, msg in self._lookup(raw)[5]]
+
+    # -- classification -----------------------------------------------------
+
+    def describe(self, tokens: tuple[Token, ...]) -> tuple[LineKind, int | None, bool]:
+        """``(kind, block number, skipped)`` of a tokenised line."""
+        return self._describe(tokens)[:3]  # type: ignore[return-value]
+
+    def _describe(
+        self, tokens: tuple[Token, ...]
+    ) -> tuple[LineKind, int | None, bool, tuple[Word, ...]]:
+        """``(kind, block number, skipped, words)`` of a tokenised line, in one pass."""
+        block_addr = self.block
+        axes = self.axes
+        has_word = has_axis = has_g = has_m = has_comment = False
+        has_percent = has_other = skipped = False
+        non_block = False
+        only_o = True
+        block: int | None = None
+        seen_block = False
+        words: list[Word] = []
+        for t in tokens:
+            if t.__class__ is Word:
+                has_word = True
+                a = t.addr  # type: ignore[union-attr]
+                if a != "N":  # Line.words leaves out N, whatever the profile calls blocks
+                    words.append(t)  # type: ignore[arg-type]
+                if a == block_addr:
+                    if not seen_block:
+                        seen_block = True
+                        v = t.value  # type: ignore[union-attr]
+                        if isinstance(v, Decimal) and v == v.to_integral_value():
+                            block = int(v)
+                    continue
+                non_block = True
+                if a != "O":
+                    only_o = False
+                if a in axes:
+                    has_axis = True
+                elif a == "G":
+                    has_g = True
+                    if t.value in _ZERO_TO_THREE:  # type: ignore[union-attr]
+                        has_axis = True  # G00–G03 count as motion even without axes
+                elif a == "M":
+                    has_m = True
+                continue
+            k = t.kind  # type: ignore[union-attr]  # ty: ignore[unresolved-attribute]
+            if k == "space":
+                continue
+            if k == "comment":
+                has_comment = True
+            elif k == "skip":
+                skipped = True
+            elif k == "percent":
+                has_percent = True
+            else:
+                has_other = True
+
+        if not has_word and not (has_comment or skipped or has_percent or has_other):
+            kind = LineKind.BLANK
+        elif has_percent:
+            kind = LineKind.HEADER
+        elif not non_block:
+            kind = LineKind.COMMENT if has_comment and not has_other else LineKind.OTHER
+        elif only_o:
+            kind = LineKind.HEADER
+        elif has_axis:
+            kind = LineKind.MOTION
+        elif has_g:
+            kind = LineKind.PREP
+        elif has_m:
+            kind = LineKind.MCODE
+        else:
+            kind = LineKind.OTHER
+        return kind, block, skipped, tuple(words)
+
+
+_dialects: dict[int, tuple[Profile, Dialect]] = {}
+
+
+def dialect(profile: Profile) -> Dialect:
+    """The (cached) dialect of a profile."""
+    entry = _dialects.get(id(profile))
+    if entry is None or entry[0] is not profile:
+        entry = _dialects[id(profile)] = (profile, Dialect(profile))
+    return entry[1]
+
+
+# --------------------------------------------------------------------------- public API
+
+
+def tokenize(
+    text: str, profile: Profile, line_no: int = 0
+) -> tuple[tuple[Token, ...], list[ParseIssue]]:
+    """Tokenise one line (without terminator)."""
+    return dialect(profile).tokenize(text, line_no)
 
 
 def parse_line(
     content: str, eol: str, index: int, profile: Profile
 ) -> tuple[Line, list[ParseIssue]]:
-    tokens, issues = tokenize(content, profile, index)
-    skipped = any(isinstance(t, Text) and t.kind == "skip" for t in tokens)
-    line = Line(
-        index=index,
-        tokens=tokens,
-        eol=eol,
-        kind=_classify(tokens, profile),
-        block_number=_block_number(tokens, profile),
-        skipped=skipped,
-    )
-    return line, issues
+    d = dialect(profile)
+    return d.line(content, eol, index), d.issues(content, index)
 
 
 def parse_text(text: str, profile: Profile) -> Program:
-    """Parse a whole program. ``parse_text(t).text == t`` for any ``t``."""
-    program = Program()
-    for index, (content, eol) in enumerate(split_lines(text)):
-        line, issues = parse_line(content, eol, index, profile)
-        program.lines.append(line)
-        program.issues.extend(issues)
-    return program
+    """Split a whole program into lines. ``parse_text(t).text == t`` for any ``t``.
+
+    Nothing is tokenised here: lines are parsed when they are read.
+    """
+    raw, eol = split_raw(text)
+    return Program(raw, eol, dialect(profile))

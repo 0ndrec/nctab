@@ -23,13 +23,13 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.reactive import reactive
+from textual.timer import Timer
 from textual.widgets import Footer, Header, Static, TabbedContent, TabPane
 
 from nctab.check import CheckReport, check_program
 from nctab.config import Config, load_config
 from nctab.core.io import read_program, write_program
-from nctab.core.parse import parse_text
-from nctab.core.state import ModalState, apply_line
+from nctab.core.state import ModalState
 from nctab.errors import NctabError
 from nctab.ops.base import OpResult, Range
 from nctab.ops.find import ReplaceSpec, replace
@@ -55,6 +55,12 @@ from nctab.tui.panels import SnippetDialog, SnippetRequest
 from nctab.tui.search_dialog import SearchDialog, SearchRequest
 
 CSS_PATH = Path(__file__).with_name("nctab.tcss")
+
+
+_SEARCH_NOW_LINES = 20_000
+"""Up to this many lines the search is redone on every keystroke."""
+_SEARCH_DELAY = 0.3
+"""Above it, the search is redone this many seconds after typing stops."""
 
 
 class StatusBar(Static):
@@ -112,8 +118,10 @@ class NctabApp(App[None]):
         self.config = config or load_config()
         self.profile = profile or load_profile(self.config.defaults.profile)
         self.path = path
-        self._saved_text = ""
+        self._saved_lines: list[str] = [""]
+        self._saved_version = -1
         self._pending_open: Path | None = None
+        self._search_timer: Timer | None = None
         self.snippets = load_snippets(self.profile.id)
 
     # -- composition --------------------------------------------------------
@@ -182,7 +190,7 @@ class NctabApp(App[None]):
             return
         self.path = path
         self.editor.load_program(program.text)
-        self._saved_text = program.text
+        self._remember_saved()
         self.modified = False
         self.refresh_outline()
         self.update_title()
@@ -193,14 +201,13 @@ class NctabApp(App[None]):
         if self.path is None:
             self.notify("No file name; use the CLI to write this buffer", severity="warning")
             return
-        text = self.editor.text
-        program = parse_text(text, self.profile)
+        program = self.editor.program
         try:
             write_program(program, self.path, backup=self.config.editor.backup)
         except NctabError as e:
             self.notify(str(e), severity="error")
             return
-        self._saved_text = text
+        self._remember_saved()
         self.modified = False
         self.update_title()
         self.say(f"Saved {self.path}")
@@ -210,9 +217,26 @@ class NctabApp(App[None]):
     def say(self, message: str) -> None:
         self.status.message = message
 
+    def _remember_saved(self) -> None:
+        """Take the buffer as it is now as the saved text."""
+        editor = self.editor
+        self._saved_lines = list(editor.document.lines)
+        self._saved_version = editor.version
+
+    def _differs_from_saved(self) -> bool:
+        """True if the buffer is not the saved text (undo back to it counts as clean).
+
+        Compares line lists: unchanged lines are the same string objects, so this
+        is a pointer walk rather than a join and compare of the whole text.
+        """
+        editor = self.editor
+        if editor.version == self._saved_version and editor.version != -1:
+            return False
+        return editor.document.lines != self._saved_lines
+
     def mark_modified(self) -> None:
         """Recompute the dirty flag from the buffer, not from an edit event."""
-        self.modified = self.editor.text != self._saved_text
+        self.modified = self._differs_from_saved()
         self.update_title()
 
     def update_title(self) -> None:
@@ -238,17 +262,7 @@ class NctabApp(App[None]):
     def current_state(self) -> ModalState | None:
         """Modal state in effect on the cursor's line."""
         editor = self.editor
-        row = editor.cursor_location[0]
-        program = editor.program
-        if row >= len(program.lines):
-            return None
-        state = ModalState(
-            position=dict.fromkeys(self.profile.axes),
-            start=dict.fromkeys(self.profile.axes),
-        )
-        for line in program.lines[: row + 1]:
-            state = apply_line(state, line, self.profile)
-        return state
+        return editor.state_at(editor.cursor_location[0])
 
     def refresh_inspector(self) -> None:
         from nctab.core.state import LineState
@@ -257,10 +271,10 @@ class NctabApp(App[None]):
         row, col = editor.cursor_location
         program = editor.program
         state = self.current_state()
-        if state is None or row >= len(program.lines):
+        if state is None or row >= len(program):
             self.inspector.update(self.profile, None, col)
             return
-        self.inspector.update(self.profile, LineState(program.lines[row], state), col)
+        self.inspector.update(self.profile, LineState(program[row], state), col)
 
     def refresh_outline(self) -> None:
         self.outline.rebuild(self.editor.program, self.profile)
@@ -270,12 +284,24 @@ class NctabApp(App[None]):
     @on(NcEditor.Changed)
     def text_changed(self) -> None:
         editor = self.editor
-        editor.invalidate_program()
-        self.modified = editor.text != self._saved_text
+        self.modified = self._differs_from_saved()
         if editor.search.query is not None:
-            editor.search.refresh(editor.program, self.profile)
-            self.status.search = f"match {editor.search.position}"
+            if editor.document.line_count <= _SEARCH_NOW_LINES:
+                self._refresh_search()
+            else:  # a big program: search again once typing pauses, not per keystroke
+                if self._search_timer is not None:
+                    self._search_timer.stop()
+                self._search_timer = self.set_timer(_SEARCH_DELAY, self._refresh_search)
         self.update_title()
+
+    def _refresh_search(self) -> None:
+        self._search_timer = None
+        editor = self.editor
+        if editor.search.query is None:
+            return
+        editor.search.refresh(editor.program, self.profile)
+        self.status.search = f"match {editor.search.position}"
+        editor.refresh()
 
     @on(NcEditor.SelectionChanged)
     def selection_changed(self) -> None:
@@ -502,7 +528,6 @@ class NctabApp(App[None]):
             stops = [s.line for s in editor.tool_stops() if s.line >= row]
             row = (stops[0] + 1) if stops else row
         editor.insert(request.body, (row, 0))
-        editor.invalidate_program()
         editor.goto_line(row, one_based=False)
         self.mark_modified()
         self.refresh_outline()
@@ -583,13 +608,7 @@ class NctabApp(App[None]):
                 self.notify(warning, severity="warning")
             return
         row, col = editor.cursor_location
-        editor.replace(
-            result.program.text,
-            (0, 0),
-            editor.document.end,
-            maintain_selection_offset=False,
-        )
-        editor.invalidate_program()
+        editor.apply_text(result.program.text)
         editor.goto_line(min(row, editor.document.line_count - 1), col, one_based=False)
         self.mark_modified()
         self.refresh_outline()

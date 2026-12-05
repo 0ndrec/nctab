@@ -1,6 +1,7 @@
 id = "fanuc-turn"
 label = "Fanuc ISO turning"
 block_number = "N"
+max_block_number = 99999
 comment = [";", "()"]
 program_delimiters = ["%"]
 axes = ["X", "Z", "Y", "C", "B", "U", "W"]

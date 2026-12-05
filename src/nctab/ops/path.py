@@ -56,23 +56,32 @@ def _delta(ls: LineState, axis: str) -> Decimal | None:
     return b - a
 
 
-def compute_path(program: Program, profile: Profile, *, digits: int = 3) -> PathLengths:
-    out = PathLengths()
-    axes = [a for a in ("X", "Y", "Z") if a in profile.axes]
+class PathMeter:
+    """Accumulates path lengths one line state at a time (see ``compute_path``)."""
 
-    for ls in iter_states(program, profile):
+    __slots__ = ("_axes", "_digits", "_profile", "out")
+
+    def __init__(self, profile: Profile, *, digits: int = 3) -> None:
+        self._profile = profile
+        self._digits = digits
+        self._axes = [a for a in ("X", "Y", "Z") if a in profile.axes]
+        self.out = PathLengths()
+
+    def add(self, ls: LineState) -> None:
         state = ls.state
         if not ls.is_motion or state.motion is None:
-            continue
+            return
+        out = self.out
         if state.in_canned_cycle:
             out.skipped += 1
-            continue
+            return
 
-        deltas = {a: _delta(ls, a) for a in axes}
+        deltas = {a: _delta(ls, a) for a in self._axes}
         if any(v is None for v in deltas.values()):
             out.skipped += 1
-            continue
+            return
         dx, dy, dz = (deltas.get(a) or Decimal(0) for a in ("X", "Y", "Z"))
+        digits = self._digits
 
         if state.motion in (0, 1):
             d = distance(dx, dy, dz, digits=digits)
@@ -81,22 +90,31 @@ def compute_path(program: Program, profile: Profile, *, digits: int = 3) -> Path
             else:
                 out.feed += d
             out.segments += 1
-            continue
+            return
 
-        length = _arc_length(ls, profile, digits)
+        length = _arc_length(ls, self._profile, digits)
         if length is None:
             out.skipped += 1
-            continue
+            return
         # helical arcs also travel along the plane normal
         normal = {"XY": dz, "ZX": dy, "YZ": dx}.get(state.plane, Decimal(0))
         out.arc += distance(length, normal, digits=digits) if normal else length
         out.segments += 1
 
-    if out.skipped:
-        out.warnings.append(
-            f"{out.skipped} motion blocks skipped (unknown position or canned cycle)"
-        )
-    return out
+    def result(self) -> PathLengths:
+        out = self.out
+        if out.skipped and not out.warnings:
+            out.warnings.append(
+                f"{out.skipped} motion blocks skipped (unknown position or canned cycle)"
+            )
+        return out
+
+
+def compute_path(program: Program, profile: Profile, *, digits: int = 3) -> PathLengths:
+    meter = PathMeter(profile, digits=digits)
+    for ls in iter_states(program, profile):
+        meter.add(ls)
+    return meter.result()
 
 
 def _arc_length(ls: LineState, profile: Profile, digits: int) -> Decimal | None:

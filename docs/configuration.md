@@ -50,6 +50,10 @@ A profile describes the control dialect: comment syntax, axis letters, arc forma
 plane codes, compensation words, number format, and the G/M code dictionary used by
 the inspector and `check`.
 
+`max_block_number` is the largest `N` the control accepts (99999 in `fanuc-mill`,
+`fanuc-turn` and `haas-mill`; unset means no limit). `renumber` warns when it would
+go past it.
+
 ```bash
 nctab stats part.nc -p haas-mill
 nctab stats part.nc -p ./my-control.toml
