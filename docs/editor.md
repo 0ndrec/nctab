@@ -28,6 +28,13 @@ nctab part.nc          # the same thing
 Opening another file is refused while the buffer has unsaved changes: save with
 `Ctrl+S`, or press `Ctrl+R` to discard them and open anyway.
 
+`F12` saves under a new name (`Ctrl+Shift+S` too, in terminals that can send it).
+The field starts with the current path and its file name selected, so typing a
+name keeps the folder; a relative name is taken from the current file's folder, or
+from the G-code folder for a new buffer. Replacing another existing file needs a
+second `Enter`. The new file becomes the open one, and keeps the original's
+encoding. `Ctrl+S` on a buffer with no file name asks for one the same way.
+
 ## Key bindings
 
 | Key | Action |
@@ -47,6 +54,7 @@ Opening another file is refused while the buffer has unsaved changes: save with
 | `Ctrl+O` | Focus left panel |
 | `Ctrl+P` | Command palette |
 | `Ctrl+S` / `Ctrl+Q` | Save / quit |
+| `F12` | Save as |
 | `F1` | Key reminder |
 
 ## Find and replace
