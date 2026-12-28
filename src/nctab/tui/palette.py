@@ -34,6 +34,7 @@ COMMANDS: tuple[Command, ...] = (
     Command("Insert a snippet", "snippet", "F2"),
     Command("Check the program for problems", "check", ""),
     Command("Save the file", "save", "Ctrl+S"),
+    Command("Save under a new name", "save_as", "F12"),
     Command("Show the file list", "toggle_side", "F9"),
 )
 

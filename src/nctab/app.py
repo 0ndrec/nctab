@@ -43,6 +43,7 @@ from nctab.snippets import load_snippets
 from nctab.tui.dialogs import (
     GotoDialog,
     RenumberDialog,
+    SaveAsDialog,
     TransformDialog,
     TransformRequest,
 )
@@ -83,6 +84,8 @@ class NctabApp(App[None]):
     # that cannot be part of a program. No bare letters, no brackets.
     BINDINGS = [
         Binding("ctrl+s", "save", "Save"),
+        # most terminals send ctrl+shift+s as ctrl+s, so F12 is the key that always works
+        Binding("f12,ctrl+shift+s", "save_as", "Save as", show=False),
         Binding("ctrl+q", "quit", "Quit"),
         Binding("ctrl+f", "find", "Find"),
         Binding("f3", "find_next", "Next match"),
@@ -118,6 +121,9 @@ class NctabApp(App[None]):
         self.config = config or load_config()
         self.profile = profile or load_profile(self.config.defaults.profile)
         self.path = path
+        # how the open file was encoded: saving writes it back the same way
+        self._encoding = "utf-8"
+        self._bom = False
         self._saved_lines: list[str] = [""]
         self._saved_version = -1
         self._pending_open: Path | None = None
@@ -189,6 +195,7 @@ class NctabApp(App[None]):
             self.notify(str(e), severity="error")
             return
         self.path = path
+        self._encoding, self._bom = program.encoding, program.bom
         self.editor.load_program(program.text)
         self._remember_saved()
         self.modified = False
@@ -199,18 +206,35 @@ class NctabApp(App[None]):
 
     def action_save(self) -> None:
         if self.path is None:
-            self.notify("No file name; use the CLI to write this buffer", severity="warning")
+            self.action_save_as()
             return
+        self.save_to(self.path)
+
+    @work
+    async def action_save_as(self) -> None:
+        base = self.path.parent if self.path is not None else self.config.defaults.gcode_dir
+        target = await self.push_screen_wait(SaveAsDialog(base, self.path))
+        if isinstance(target, Path):
+            self.save_to(target)
+
+    def save_to(self, path: Path) -> bool:
+        """Write the buffer to ``path`` and make that the open file."""
         program = self.editor.program
+        program.encoding, program.bom = self._encoding, self._bom
         try:
-            write_program(program, self.path, backup=self.config.editor.backup)
+            write_program(program, path, backup=self.config.editor.backup)
         except NctabError as e:
             self.notify(str(e), severity="error")
-            return
+            return False
+        renamed = path != self.path
+        self.path = path
         self._remember_saved()
         self.modified = False
         self.update_title()
-        self.say(f"Saved {self.path}")
+        if renamed:
+            self.explorer.reload()  # the new file belongs in the list
+        self.say(f"Saved {path}")
+        return True
 
     # -- status -------------------------------------------------------------
 
@@ -404,7 +428,8 @@ class NctabApp(App[None]):
         self.say(
             "^F find  F3/shift+F3 next,prev  ^G goto  F4/shift+F4 tool  "
             "F5/shift+F5 motion  ^B mark  ^J jump  ^H replace  ^N renumber  "
-            "^T transform  F2 snippet  F9 outline/files  ^O side  ^P commands  ^S save  ^Q quit"
+            "^T transform  F2 snippet  F9 outline/files  ^O side  ^P commands  ^S save  "
+            "F12 save as  ^Q quit"
         )
 
     @work

@@ -97,6 +97,10 @@ Screen {
     margin-top: 1;
 }
 
+.dialog-hint.-warning {
+    color: $warning;
+}
+
 .dialog-row {
     height: auto;
     align-vertical: middle;

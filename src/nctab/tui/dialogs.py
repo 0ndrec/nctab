@@ -7,8 +7,10 @@ never duplicates transform logic (goal.md section 10). Find and replace live in
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from textual import on
 from textual.app import ComposeResult
@@ -16,6 +18,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 from textual.widgets._select import NoSelection
+from textual.widgets.input import Selection
 
 from nctab.ops.renumber import RenumberSpec
 
@@ -77,6 +80,85 @@ class GotoDialog(NcDialog):
     @on(Input.Submitted)
     def submit(self, event: Input.Submitted) -> None:
         self.dismiss(event.value.strip())
+
+
+# --------------------------------------------------------------------------- save as
+
+
+def resolve_target(text: str, base: Path) -> Path:
+    """The file a typed name means: ``~`` expanded, a relative name taken from ``base``."""
+    path = Path(text.strip()).expanduser()
+    return path if path.is_absolute() else base / path
+
+
+def _same_file(a: Path, b: Path | None) -> bool:
+    if b is None:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+class SaveAsDialog(NcDialog):
+    """Ask where to write the buffer. Returns the ``Path``, or ``None`` on Escape.
+
+    The field starts with the current file's path and its name selected, so typing
+    replaces the name and keeps the folder. A name that belongs to another file
+    needs a second Enter, so a typo cannot silently replace a program.
+    """
+
+    HINT = "Enter saves, Escape cancels"
+
+    def __init__(self, base: Path, current: Path | None = None) -> None:
+        super().__init__("Save as")
+        self.base = base
+        """Folder a relative name is taken from."""
+        self.current = current
+        self._confirmed: Path | None = None
+
+    def compose(self) -> ComposeResult:
+        initial = str(self.current) if self.current else os.path.join(self.base, "")
+        with Vertical(classes="dialog dialog-wide"):
+            yield Label("Save as", classes="dialog-title")
+            yield Input(value=initial, select_on_focus=False, id="saveas-path")
+            yield Static(self.HINT, id="saveas-hint", classes="dialog-hint")
+
+    def on_mount(self) -> None:
+        field = self.query_one("#saveas-path", Input)
+        field.focus()
+        end = len(field.value)
+        start = end - len(self.current.name) if self.current else end
+        field.selection = Selection(start, end)
+
+    def _hint(self, message: str, *, warn: bool = True) -> None:
+        hint = self.query_one("#saveas-hint", Static)
+        hint.update(message)
+        hint.set_class(warn, "-warning")
+
+    @on(Input.Changed, "#saveas-path")
+    def changed(self) -> None:
+        if self._confirmed is not None:
+            self._confirmed = None
+            self._hint(self.HINT, warn=False)
+
+    @on(Input.Submitted, "#saveas-path")
+    def submit(self, event: Input.Submitted) -> None:
+        if not event.value.strip():
+            self._hint("Give a file name")
+            return
+        path = resolve_target(event.value, self.base)
+        if path.is_dir():
+            self._hint(f"{path} is a folder; add a file name")
+            return
+        if not path.parent.is_dir():
+            self._hint(f"No folder {path.parent}")
+            return
+        if path.exists() and not _same_file(path, self.current) and path != self._confirmed:
+            self._confirmed = path
+            self._hint(f"{path.name} already exists: Enter again replaces it")
+            return
+        self.dismiss(path)
 
 
 # --------------------------------------------------------------------------- find

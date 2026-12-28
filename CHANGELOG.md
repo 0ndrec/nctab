@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Save as in the editor: `F12` (or `Ctrl+Shift+S` where the terminal sends it)
+  and the command palette. Replacing another existing file needs a second
+  `Enter`. `Ctrl+S` on a buffer with no file name now asks for one instead of
+  refusing.
+
+### Fixed
+
+- Saving from the editor keeps the file's encoding: a cp1251 program (or a
+  UTF-8 one with a BOM) was rewritten as plain UTF-8.
+
 ## [0.2.1]
 
 ### Changed
